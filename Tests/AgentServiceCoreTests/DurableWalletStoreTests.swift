@@ -10,7 +10,7 @@ private final class StoreTestAnchor: ContinuityAnchorStore, @unchecked Sendable 
     func write(_ anchor: ContinuityAnchor) throws { lock.withLock { value = anchor } }
 }
 private func storePolicy() -> AuthorityPolicy {
-    .init(bridge: .init(teamIdentifier: "test", signingIdentifier: "bridge"),
+    .init(appleIntegration: .init(teamIdentifier: "test", signingIdentifier: "bridge"),
           owner: .init(teamIdentifier: "test", signingIdentifier: "owner"),
           accountIDs: [], capabilities: ["read", "prepare", "submit", "receive", "sync"], ownerAuthenticationAge: 30)
 }

@@ -4,7 +4,7 @@ import AgentValues
 import Foundation
 @testable import AgentServiceCore
 
-/// Explicit owner-only recovery composition. This never qualifies assembly, MCP or native IPC.
+/// Explicit owner-only recovery composition. This never qualifies a live assembly or native IPC.
 /// Ordinary assembly reopen failures are propagated and never select this path automatically.
 final class FixtureRecoveryRuntime: OwnerControlTransport, @unchecked Sendable {
     private let lock = NSLock()

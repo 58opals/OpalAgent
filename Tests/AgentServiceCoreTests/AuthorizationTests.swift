@@ -312,7 +312,7 @@ private func ownerAuthentication(at time: Int64) -> OwnerAuthenticationEvidence 
 private func authorizationAuthority(ledger: AuthorizationLedger? = nil) -> AuthorizationAuthority {
     AuthorizationAuthority(
         ledger: ledger ?? AuthorizationLedger(walletID: "wallet-a", network: "test-network", generation: 1, grants: []),
-        expectedBridgeIdentity: bridgeIdentity, trustedOwnerIdentity: ownerIdentity,
+        expectedAppleIntegrationIdentity: bridgeIdentity, trustedOwnerIdentity: ownerIdentity,
         maximumOwnerAuthenticationAge: 60
     )
 }

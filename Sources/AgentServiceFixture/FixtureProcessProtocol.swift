@@ -5,7 +5,7 @@ import CryptoKit
 import Darwin
 import Foundation
 
-/// Finite nonshipping process-control values. This channel is never an MCP capability.
+/// Finite nonshipping process-control values. This channel is only for disposable fixture controls.
 struct FixtureControlMessage: Codable, Sendable {
     let version: Int
     let id: UUID
@@ -46,6 +46,7 @@ struct FixtureControlMessage: Codable, Sendable {
     var lookup: OperationLookup? = nil
     var connection: String? = nil
     var controller: Bool? = nil
+    var nativeFrame: Data? = nil
     init(id: UUID = UUID(), kind: String) { version = 1; self.id = id; self.kind = kind }
 }
 struct FixtureGrantRevocation: Codable, Sendable {
@@ -159,7 +160,7 @@ final class FixtureControlSocket: @unchecked Sendable {
     static func message(_ frame: (UInt8, Data)) throws -> FixtureControlMessage {
         guard frame.0 == 1 else { throw FixtureFailure.invalidArguments }
         let value = try JSONDecoder().decode(FixtureControlMessage.self, from: frame.1)
-        let allowed: Set<String> = ["version", "id", "kind", "namespace", "runID", "capability", "resume", "recoveryOnly", "epoch", "wallet", "expectedRevision", "approvalRequired", "status", "policy", "challenge", "allow", "snapshot", "problem", "phase", "seconds", "wallTime", "operation", "requestKey", "relayContext", "relayReceipt", "grant", "receive", "facts", "page", "accounts", "payments", "previewContext", "payment", "revocation", "grantSelector", "preparation", "lookup", "connection", "controller"]
+        let allowed: Set<String> = ["version", "id", "kind", "namespace", "runID", "capability", "resume", "recoveryOnly", "epoch", "wallet", "expectedRevision", "approvalRequired", "status", "policy", "challenge", "allow", "snapshot", "problem", "phase", "seconds", "wallTime", "operation", "requestKey", "relayContext", "relayReceipt", "grant", "receive", "facts", "page", "accounts", "payments", "previewContext", "payment", "revocation", "grantSelector", "preparation", "lookup", "connection", "controller", "nativeFrame"]
         guard value.version == 1,
               let object = try JSONSerialization.jsonObject(with: frame.1) as? [String: Any],
               Set(object.keys).isSubset(of: allowed) else { throw FixtureFailure.invalidArguments }
@@ -329,7 +330,7 @@ final class FixtureProcessOwnership: @unchecked Sendable {
         try JSONDecoder().decode(FixtureStoreManifest.self, from: Self.readAt(namespaceFD, name: "store.json", maximum: 8192))
     }
     func seal(walletID: String, installationID: String, accountID: String, profile: String,
-              grantID: String = "protocol-fixture-grant") throws {
+              grantID: String = "service-fixture-grant") throws {
         let names = ["journal.sqlite", "custody.scope", "writer.lock"]
         if stateFD == nil {
             let fd = openat(namespaceFD, "state", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)

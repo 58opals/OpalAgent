@@ -182,6 +182,9 @@ final class FixtureClientSession: Sendable {
         self.handlers = handlers; self.connection = connection
         client = CapabilityClient(transport: FixtureCapabilityTransport(handlers: handlers, connection: connection, chain: chain, trace: trace))
     }
+    func packet(_ bytes: Data) async -> Data {
+        await NativeServiceFrames.integration(bytes, handlers: handlers, connection: connection)
+    }
     func close() async { connection.invalidate(); await handlers.disconnect(connection) }
 }
 struct FixtureConsent: OwnerConsentProvider {

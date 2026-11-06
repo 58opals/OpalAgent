@@ -88,7 +88,7 @@ struct ReceiveFixture: Sendable {
         let continuity = ContinuityCoordinator(database: journal, anchor: anchor)
         let identity = SignedPeerIdentity(teamIdentifier: "disposable-team", signingIdentifier: "owner")
         let bridge = SignedPeerIdentity(teamIdentifier: "disposable-team", signingIdentifier: "bridge")
-        let policy = AuthorityPolicy(bridge: bridge, owner: identity, accountIDs: ["account"],
+        let policy = AuthorityPolicy(appleIntegration: bridge, owner: identity, accountIDs: ["account"],
             capabilities: ["read", "sync", "receive", "prepare", "submit", "cancel"], ownerAuthenticationAge: 30)
         let peer = PeerEvidence(identity: bridge, signatureValidated: true)
         let owner = OwnerAuthenticationEvidence(peer: .init(identity: identity, signatureValidated: true),

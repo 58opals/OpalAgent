@@ -7,24 +7,19 @@ import Testing
 struct IntegrationProfileWireTests {
     @Test func appleChannelPinsWalletIdentityWithoutOwnerOrDefaultFactoryFallback() throws {
         let service = try NativeSignedIdentity(teamIdentifier: "AAAAAAAAAA", signingIdentifier: "fixture.service")
-        let bridge = try NativeSignedIdentity(teamIdentifier: "AAAAAAAAAA", signingIdentifier: "fixture.bridge")
         let wallet = try NativeSignedIdentity(teamIdentifier: "AAAAAAAAAA", signingIdentifier: "fixture.wallet")
-        let legacy = try NativeDeploymentPolicy(service: service, bridge: bridge, wallet: wallet,
-            integrationMachService: "fixture.integration", ownerMachService: "fixture.owner")
-        #expect(legacy.appleIntegrationMachService == nil)
-        let factory = NativeClientFactory(deployment: ProfileDeployment(policy: legacy))
-        #expect(throws: ClientFailure.unavailable) { try factory.integrationTransport(credential: Data(repeating: 1, count: 32), peerProfile: .appleAutomation) }
         #expect(throws: ClientFailure.unavailable) { try NativeClientFactory().integrationTransport(credential: Data(repeating: 1, count: 32), peerProfile: .appleAutomation) }
-        let configured = try NativeDeploymentPolicy(service: service, bridge: bridge, wallet: wallet,
-            integrationMachService: "fixture.integration", ownerMachService: "fixture.owner", appleIntegrationMachService: "fixture.apple")
+        let configured = try NativeDeploymentPolicy(service: service, wallet: wallet,
+            ownerMachService: "fixture.owner", appleIntegrationMachService: "fixture.apple")
+        let factory = NativeClientFactory(deployment: ProfileDeployment(policy: configured))
+        #expect(throws: ClientFailure.unavailable) { try factory.integrationTransport(credential: Data(repeating: 1, count: 32), peerProfile: .mcp) }
         #expect(configured.peer(for: .appleAutomation) == wallet)
-        #expect(configured.peer(for: .integration) == bridge && configured.peer(for: .owner) == wallet)
+        #expect(configured.peer(for: .owner) == wallet)
         #expect(configured.machService(for: .appleAutomation) != configured.machService(for: .owner))
-        #expect(configured.machService(for: .appleAutomation) != configured.machService(for: .integration))
-        for name in ["fixture.integration", "fixture.owner", "", "*"] {
+        for name in ["fixture.owner", "", "*"] {
             #expect(throws: NativeIPCFailure.untrustedPeer) {
-                try NativeDeploymentPolicy(service: service, bridge: bridge, wallet: wallet,
-                    integrationMachService: "fixture.integration", ownerMachService: "fixture.owner", appleIntegrationMachService: name)
+                try NativeDeploymentPolicy(service: service, wallet: wallet,
+                    ownerMachService: "fixture.owner", appleIntegrationMachService: name)
             }
         }
         // No configured factory sends a message here. Artifact qualification and signed NSXPC execution remain separate proof.
@@ -48,10 +43,12 @@ struct IntegrationProfileWireTests {
         let decoded = try NativeWire.decodeOwnerResponse(response, requestID: id, method: .enrollIntegration)
         guard case .enrollIntegration(let issued) = decoded.result else { throw NativeIPCFailure.malformedFrame }
         #expect(issued.grant == grant && issued.credential.withBytes { $0 == marker })
-        let legacy = try EnrollmentRequest(wallet: wallet, integrationID: "legacy", accountIDs: ["account"], scopes: [.read])
+        let defaultRequest = try EnrollmentRequest(wallet: wallet, integrationID: "apple", accountIDs: ["account"], scopes: [.read])
+        #expect(defaultRequest.peerProfile == .appleAutomation)
+        let legacy = try EnrollmentRequest(wallet: wallet, integrationID: "legacy", accountIDs: ["account"], scopes: [.read], peerProfile: .mcp)
         #expect(legacy.peerProfile == .mcp)
         #expect(try NativeWire.reviewCommitment(.enrollIntegration(input)) != NativeWire.reviewCommitment(.enrollIntegration(EnrollmentRequest(
-            wallet: wallet, integrationID: "apple", accountIDs: ["account"], scopes: [.read]))))
+            wallet: wallet, integrationID: "apple", accountIDs: ["account"], scopes: [.read], peerProfile: .mcp))))
     }
 
     @Test(arguments: ["null", "unknown", "number", "ownerField"])
@@ -78,9 +75,9 @@ struct IntegrationProfileWireTests {
         #expect(throws: NativeIPCFailure.malformedFrame) { try NativeWire.decodeOwnerRequest(malformed) }
     }
 
-    @Test func oldHelloBytesStayStableAndAppleHelloCannotBecomeOwner() throws {
+    @Test func retiredMCPHelloIsRefusedAndAppleHelloCannotBecomeOwner() throws {
         let original = Data("{\"channel\":\"integration\",\"connectionID\":\"connection\"}".utf8)
-        #expect(try NativeWire.encode(NativeHello(channel: .integration, connectionID: "connection")) == original)
+        #expect(throws: NativeIPCFailure.malformedFrame) { try NativeWire.decode(NativeHello.self, from: original) }
         let apple = NativeHello(channel: .appleAutomation, connectionID: "connection")
         #expect(try NativeWire.decode(NativeHello.self, from: NativeWire.encode(apple)) == apple)
         #expect(apple.channel != .owner)

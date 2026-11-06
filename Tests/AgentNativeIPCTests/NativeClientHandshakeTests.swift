@@ -12,10 +12,10 @@ struct NativeClientHandshakeTests {
         let channel = handshakeChannel(factory)
         let pending = Task { try await channel.ready() }
         let hello = try await link.nextExchange()
-        try expectHello(hello, channel: "integration")
+        try expectHello(hello, channel: "appleAutomation")
         try link.reply(to: hello, packet: literalReply(to: hello, kind: "helloResponse", connection: firstConnection))
         let auth = try await link.nextExchange()
-        try expectAuthentication(auth, hello: hello, channel: "integration", connection: firstConnection)
+        try expectAuthentication(auth, hello: hello, channel: "appleAutomation", connection: firstConnection)
         try link.reply(to: auth, packet: literalReply(to: auth, kind: "authenticated", connection: firstConnection), retire: true)
         await #expect(throws: ClientFailure.unavailable) { try await pending.value }
         #expect(link.exchanges.map(\.mode) == ["hello", "authenticate"])
@@ -30,13 +30,12 @@ struct NativeClientHandshakeTests {
         #expect(prerequisites.checks == 1 && factory.openings == 0)
     }
 
-    @Test(arguments: [IntegrationPeerProfile.mcp, .appleAutomation])
-    func integrationCredentialsFollowValidatedHelloAndExactAcknowledgement(_ profile: IntegrationPeerProfile) async throws {
+    @Test func integrationCredentialsFollowValidatedHelloAndExactAcknowledgement() async throws {
         let link = ScriptedHandshakeLink(), factory = HandshakeLinkFactory()
         factory.append(link)
         defer { factory.close() }
-        let selected: NativeChannel = profile == .mcp ? .integration : .appleAutomation
-        let spelling = profile == .mcp ? "integration" : "appleAutomation"
+        let selected: NativeChannel = .appleAutomation
+        let spelling = "appleAutomation"
         let channel = handshakeChannel(factory, channel: selected)
         let pending = Task { try await channel.ready() }
         let hello = try await link.nextExchange()
@@ -60,12 +59,12 @@ struct NativeClientHandshakeTests {
         let channel = handshakeChannel(factory)
         let pending = Task { try await channel.ready() }
         let hello = try await link.nextExchange()
-        try expectHello(hello, channel: "integration")
+        try expectHello(hello, channel: "appleAutomation")
         let response: NativeOwnerPacket
         if fault == .malformedFrame { response = NativeOwnerPacket(frame: Data([0xff])) }
         else {
             response = try literalReply(to: hello, kind: "helloResponse",
-                channel: fault == .wrongChannel ? "owner" : "integration",
+                channel: fault == .wrongChannel ? "owner" : "appleAutomation",
                 connection: fault == .invalidConnection ? "not-a-uuid" : firstConnection,
                 correlation: fault == .wrongCorrelation ? foreignCorrelation : nil)
         }
@@ -83,10 +82,10 @@ struct NativeClientHandshakeTests {
         let prerequisites = HandshakePrerequisites(), channel = handshakeChannel(factory, prerequisites: prerequisites)
         let pending = Task { try await channel.ready() }
         let hello = try await first.nextExchange()
-        try expectHello(hello, channel: "integration")
+        try expectHello(hello, channel: "appleAutomation")
         try first.reply(to: hello, packet: literalReply(to: hello, kind: "helloResponse", connection: firstConnection))
         let auth = try await first.nextExchange()
-        try expectAuthentication(auth, hello: hello, channel: "integration", connection: firstConnection)
+        try expectAuthentication(auth, hello: hello, channel: "appleAutomation", connection: firstConnection)
         try first.reply(to: auth, packet: literalReply(to: auth, kind: "authenticated",
             connection: fault == .changedGreeting ? secondConnection : firstConnection,
             correlation: fault == .wrongCorrelation ? foreignCorrelation : nil))
@@ -112,7 +111,7 @@ struct NativeClientHandshakeTests {
         #expect(link.exchanges.allSatisfy { $0.credential == nil })
     }
 
-    @Test(arguments: [AgentNativeIPC.NativeChannel.owner, .integration, .appleAutomation])
+    @Test(arguments: [AgentNativeIPC.NativeChannel.owner, .appleAutomation])
     func retirementDuringBindingCannotPublishReadinessOrReleaseAuthentication(_ selected: AgentNativeIPC.NativeChannel) async throws {
         let link = ScriptedHandshakeLink(retireOnBind: true), factory = HandshakeLinkFactory()
         factory.append(link)
@@ -121,7 +120,7 @@ struct NativeClientHandshakeTests {
         let pending = Task { try await channel.ready() }
         let hello = try await link.nextExchange()
         let spelling: String
-        switch selected { case .owner: spelling = "owner"; case .integration: spelling = "integration"; case .appleAutomation: spelling = "appleAutomation" }
+        switch selected { case .owner: spelling = "owner"; case .appleAutomation: spelling = "appleAutomation" }
         try expectHello(hello, channel: spelling)
         try link.reply(to: hello, packet: literalReply(to: hello, kind: "helloResponse", channel: spelling, connection: firstConnection))
         await #expect(throws: ClientFailure.unavailable) { try await pending.value }
@@ -172,7 +171,7 @@ struct NativeClientHandshakeTests {
         let original = try await channel.acquireInitialization()
         if outcome == .failure {
             let hello = try await first.nextExchange()
-            try expectHello(hello, channel: "integration")
+            try expectHello(hello, channel: "appleAutomation")
             try first.fail(hello)
             await #expect(throws: HandshakeFixtureFailure.injected) { try await channel.finishInitialization(original) }
         } else {
@@ -209,10 +208,10 @@ struct NativeClientHandshakeTests {
         first.invalidate()
         let pending = Task { try await channel.ready() }
         let hello = try await second.nextExchange()
-        try expectHello(hello, channel: "integration")
+        try expectHello(hello, channel: "appleAutomation")
         try second.reply(to: hello, packet: literalReply(to: hello, kind: "helloResponse", connection: secondConnection))
         let newAuth = try await second.nextExchange()
-        try expectAuthentication(newAuth, hello: hello, channel: "integration", connection: secondConnection)
+        try expectAuthentication(newAuth, hello: hello, channel: "appleAutomation", connection: secondConnection)
         #expect(newAuth.id != oldAuth.id && newAuth.connection != oldAuth.connection)
         try second.reply(to: newAuth, packet: oldAcknowledgement)
         await #expect(throws: NativeIPCFailure.malformedFrame) { try await pending.value }
@@ -236,7 +235,7 @@ private enum RetainedOutcome: CaseIterable { case failure, success }
 private enum HandshakeFixtureFailure: Error { case injected, unexpectedExchange, closed }
 
 private typealias HandshakeChannel = NativeClientChannel<ScriptedHandshakeLink>
-private func handshakeChannel(_ factory: HandshakeLinkFactory, channel: NativeChannel = .integration,
+private func handshakeChannel(_ factory: HandshakeLinkFactory, channel: NativeChannel = .appleAutomation,
                               prerequisites: HandshakePrerequisites = HandshakePrerequisites()) -> HandshakeChannel {
     NativeClientChannel(deployment: prerequisites, channel: channel,
         credential: channel == .owner ? nil : handshakeCredential, makeLink: { factory.make() })
@@ -254,14 +253,14 @@ private func expectAuthentication(_ request: ObservedHandshakeExchange, hello: O
 }
 @discardableResult private func completeHandshake(_ link: ScriptedHandshakeLink, connection: String) async throws -> ObservedHandshakeExchange {
     let hello = try await link.nextExchange()
-    try expectHello(hello, channel: "integration")
+    try expectHello(hello, channel: "appleAutomation")
     try link.reply(to: hello, packet: literalReply(to: hello, kind: "helloResponse", connection: connection))
     let auth = try await link.nextExchange()
-    try expectAuthentication(auth, hello: hello, channel: "integration", connection: connection)
+    try expectAuthentication(auth, hello: hello, channel: "appleAutomation", connection: connection)
     try link.reply(to: auth, packet: literalReply(to: auth, kind: "authenticated", connection: connection))
     return auth
 }
-private func literalReply(to request: ObservedHandshakeExchange, kind: String, channel: String = "integration",
+private func literalReply(to request: ObservedHandshakeExchange, kind: String, channel: String = "appleAutomation",
                           connection: String, correlation: String? = nil) throws -> NativeOwnerPacket {
     let payload = try JSONSerialization.data(withJSONObject: ["channel": channel, "connectionID": connection])
     let frame = try JSONSerialization.data(withJSONObject: ["protocolVersion": 1, "requestID": correlation ?? request.id,

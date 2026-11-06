@@ -7,7 +7,7 @@ import Testing
 
 struct IntegrationPeerProfileTests {
     @Test(arguments: ["intact", "pending", "restricted"])
-    func originalLegacyStoresKeepExactCanonicalCommitmentsAndAuthority(variant: String) throws {
+    func originalLegacyStoresKeepExactCanonicalCommitmentsAndRetainedState(variant: String) throws {
         let original = try legacyURL(variant)
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.copyItem(at: original, to: directory)
@@ -111,31 +111,38 @@ struct IntegrationPeerProfileTests {
         let wallet = SignedPeerIdentity(teamIdentifier: "SYNTHETIC1", signingIdentifier: "test.wallet")
         let bridgePeer = PeerEvidence(identity: bridge, signatureValidated: true), walletPeer = PeerEvidence(identity: wallet, signatureValidated: true)
         let ledger = AuthorizationLedger(walletID: "legacy-wallet", network: "mainnet", generation: 7, grants: [legacy, apple])
-        var authority = AuthorizationAuthority(ledger: ledger, expectedBridgeIdentity: bridge, trustedOwnerIdentity: wallet,
-            maximumOwnerAuthenticationAge: 30, expectedAppleIntegrationIdentity: wallet)
-        let mcp = try authority.authenticate(connectionID: "mcp", peer: bridgePeer, credential: mcpCredential, now: 100)
+        var authority = AuthorizationAuthority(ledger: ledger, expectedAppleIntegrationIdentity: wallet, trustedOwnerIdentity: wallet,
+            maximumOwnerAuthenticationAge: 30)
+        #expect(throws: AuthorizationFailure.untrustedPeer) { try authority.authenticate(connectionID: "mcp", peer: bridgePeer, credential: mcpCredential, now: 100) }
         let session = try authority.authenticate(connectionID: "apple", peer: walletPeer, credential: appleCredential, now: 100)
-        #expect(mcp.peerProfile == .mcp && session.peerProfile == .appleAutomation)
+        #expect(session.peerProfile == .appleAutomation)
         #expect(throws: AuthorizationFailure.untrustedPeer) { try authority.authenticate(connectionID: "mcp", peer: bridgePeer, credential: appleCredential, now: 100) }
         #expect(throws: AuthorizationFailure.untrustedPeer) { try authority.authenticate(connectionID: "apple", peer: walletPeer, credential: mcpCredential, now: 100) }
         let operation = AuthorizationOperation(walletID: "legacy-wallet", network: "mainnet", accountID: "account", capability: "read")
         #expect(try authority.authorize(session: session, connectionID: "apple", peer: walletPeer, operation: operation, now: 100) == session.principal)
         #expect(throws: AuthorizationFailure.staleSession) { try authority.authorize(session: session, connectionID: "other", peer: walletPeer, operation: operation, now: 100) }
         let owner = OwnerAuthenticationEvidence(peer: walletPeer, authenticationSucceeded: true, authenticatedAt: 100)
+        let retainedLedger = authority.ledger
+        #expect(throws: AuthorizationFailure.untrustedPeer) {
+            try authority.issueGrant(id: "retired", integrationID: "retired", accountIDs: ["account"],
+                capabilities: ["read"], expiresAt: nil, owner: owner, now: 100, peerProfile: .mcp)
+        }
+        #expect(throws: AuthorizationFailure.untrustedPeer) { try authority.rotateGrant(id: legacy.id, owner: owner, now: 100) }
+        #expect(authority.ledger == retainedLedger)
         let replacement = try authority.rotateGrant(id: apple.id, owner: owner, now: 100)
         #expect(authority.ledger.grants.first { $0.id == apple.id }?.peerProfile == .appleAutomation)
         #expect(throws: AuthorizationFailure.staleSession) { try authority.authorize(session: session, connectionID: "apple", peer: walletPeer, operation: operation, now: 100) }
         let fresh = try authority.authenticate(connectionID: "new", peer: walletPeer, credential: replacement.rawValue, now: 100)
         var newer = authority.ledger
         newer.generation += 1
-        let newGeneration = AuthorizationAuthority(ledger: newer, expectedBridgeIdentity: bridge,
-            trustedOwnerIdentity: wallet, maximumOwnerAuthenticationAge: 30, expectedAppleIntegrationIdentity: wallet)
+        let newGeneration = AuthorizationAuthority(ledger: newer, expectedAppleIntegrationIdentity: wallet,
+            trustedOwnerIdentity: wallet, maximumOwnerAuthenticationAge: 30)
         #expect(throws: AuthorizationFailure.staleSession) { try newGeneration.authorize(session: fresh, connectionID: "new", peer: walletPeer, operation: operation, now: 100) }
-        let reset = AuthorizationAuthority(ledger: authority.ledger.disablingAllGrants(), expectedBridgeIdentity: bridge,
-            trustedOwnerIdentity: wallet, maximumOwnerAuthenticationAge: 30, expectedAppleIntegrationIdentity: wallet)
+        let reset = AuthorizationAuthority(ledger: authority.ledger.disablingAllGrants(), expectedAppleIntegrationIdentity: wallet,
+            trustedOwnerIdentity: wallet, maximumOwnerAuthenticationAge: 30)
         #expect(throws: AuthorizationFailure.revoked) { try reset.authorize(session: fresh, connectionID: "new", peer: walletPeer, operation: operation, now: 100) }
-        let unconfigured = AuthorizationAuthority(ledger: ledger, expectedBridgeIdentity: bridge, trustedOwnerIdentity: wallet, maximumOwnerAuthenticationAge: 30)
-        #expect(throws: AuthorizationFailure.untrustedPeer) { try unconfigured.authenticate(connectionID: "apple", peer: walletPeer, credential: appleCredential, now: 100) }
+        let wrongIdentity = AuthorizationAuthority(ledger: ledger, expectedAppleIntegrationIdentity: bridge, trustedOwnerIdentity: wallet, maximumOwnerAuthenticationAge: 30)
+        #expect(throws: AuthorizationFailure.untrustedPeer) { try wrongIdentity.authenticate(connectionID: "apple", peer: walletPeer, credential: appleCredential, now: 100) }
         #expect(throws: AuthorizationFailure.untrustedPeer) { try authority.requireOwner(owner: OwnerAuthenticationEvidence(peer: bridgePeer, authenticationSucceeded: true, authenticatedAt: 100), now: 100) }
     }
 
@@ -148,10 +155,9 @@ struct IntegrationPeerProfileTests {
         try journal.write(state)
         let anchor = ProfileTestAnchor(ContinuityAnchor(committed: original))
         let coordinator = ContinuityCoordinator(database: journal, anchor: anchor)
-        let bridge = SignedPeerIdentity(teamIdentifier: "SYNTHETIC1", signingIdentifier: "test.bridge")
         let wallet = SignedPeerIdentity(teamIdentifier: "SYNTHETIC1", signingIdentifier: "test.wallet")
-        let policy = AuthorityPolicy(bridge: bridge, owner: wallet, accountIDs: ["account"], capabilities: ["read"],
-            ownerAuthenticationAge: 30, appleIntegration: wallet)
+        let policy = AuthorityPolicy(appleIntegration: wallet, owner: wallet, accountIDs: ["account"], capabilities: ["read"],
+            ownerAuthenticationAge: 30)
         let service = try ServiceAuthority(continuity: coordinator, policy: policy)
         let owner = OwnerAuthenticationEvidence(peer: PeerEvidence(identity: wallet, signatureValidated: true),
             authenticationSucceeded: true, authenticatedAt: 100)

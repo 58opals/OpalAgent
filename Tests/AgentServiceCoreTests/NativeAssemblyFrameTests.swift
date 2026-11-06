@@ -83,8 +83,7 @@ struct NativeAssemblyFrameTests {
         await assembly.shutdown()
     }
 
-    @Test(arguments: [IntegrationPeerProfile.mcp, .appleAutomation])
-    func framedIntegrationAdmissionsKeepProfilesRolesAndRevocationSeparate(_ profile: IntegrationPeerProfile) async throws {
+    @Test func framedIntegrationAdmissionsKeepRolesAndRevocationSeparate() async throws {
         let f = NativeFrameFixture()
         defer { f.remove() }
         let assembly = try f.fresh()
@@ -93,9 +92,13 @@ struct NativeAssemblyFrameTests {
         let ownerTransport = try f.ownerTransport(owner)
         let client = OwnerControlClient(transport: ownerTransport)
         let wallet = try await f.createEnabled(client)
-        let issued = try await f.enroll(wallet, client: client, profile: profile)
-        let channel: NativeChannel = profile == .mcp ? .integration : .appleAutomation
-        let other: NativeChannel = profile == .mcp ? .appleAutomation : .integration
+        let beforeEnrollment = try f.state().reference()
+        await #expect(throws: (any Error).self) {
+            try await f.enroll(wallet, client: client, profile: .mcp)
+        }
+        #expect(try f.state().reference() == beforeEnrollment)
+        let issued = try await f.enroll(wallet, client: client)
+        let channel: NativeChannel = .appleAutomation
         let handlers = try f.hosts.handlers(channel)
         let connection = try await f.connect(channel)
         try await handlers.authenticate(issued.credential.withBytes { $0 }, connection: connection)
@@ -105,13 +108,8 @@ struct NativeAssemblyFrameTests {
         }
         #expect(wallets.items.map(\.scope) == [wallet])
         let baseline = try f.state().reference(), effects = f.effects.counts, reads = f.keyReads
-        let wrongProfile = try await f.connect(other)
-        await #expect(throws: (any Error).self) {
-            try await f.hosts.handlers(other).authenticate(issued.credential.withBytes { $0 }, connection: wrongProfile)
-        }
         let id = UUID()
         let request = try NativeWire.capabilityRequest(.init(call: .listWallets(PageRequest())), requestID: id)
-        try expectNativeProblem(await NativeServiceFrames.integration(request, handlers: f.hosts.handlers(other), connection: wrongProfile), id: id, code: .unavailable)
         let unauthenticated = try await f.connect(channel)
         try expectNativeProblem(await NativeServiceFrames.integration(request, handlers: handlers, connection: unauthenticated), id: id, code: .unavailable)
         // Malformed representatives use a valid authenticated handle, rather than relying on retirement.
@@ -210,8 +208,8 @@ struct NativeAssemblyFrameTests {
         let ownerClient = OwnerControlClient(transport: try f.ownerTransport(owner))
         let wallet = try await f.createEnabled(ownerClient)
         let issued = try await f.enroll(wallet, client: ownerClient)
-        let handlers = try f.hosts.handlers(.integration)
-        let connection = try await f.connect(.integration)
+        let handlers = try f.hosts.handlers(.appleAutomation)
+        let connection = try await f.connect(.appleAutomation)
         try await handlers.authenticate(issued.credential.withBytes { $0 }, connection: connection)
         let client = CapabilityClient(transport: NativeFrameCapabilityTransport(handlers: handlers, connection: connection))
         let account = try AccountScope(wallet: wallet, accountID: NativeFrameSeeds.accountID)
@@ -263,8 +261,8 @@ struct NativeAssemblyFrameTests {
         try await reopened.start()
         try await reopened.continuePending()
         try await nativeFrameEventually { try f.state().payments.first { $0.id == selector.operationID }?.blocker == "relayNotEligible" }
-        let currentHandlers = try f.hosts.handlers(.integration)
-        let current = try await f.connect(.integration)
+        let currentHandlers = try f.hosts.handlers(.appleAutomation)
+        let current = try await f.connect(.appleAutomation)
         try await currentHandlers.authenticate(issued.credential.withBytes { $0 }, connection: current)
         let next = CapabilityClient(transport: NativeFrameCapabilityTransport(handlers: currentHandlers, connection: current))
         let baseline = try f.state(), counts = f.effects.counts, reads = f.keyReads
@@ -352,10 +350,9 @@ private final class NativeFrameFixture: Sendable {
     let clock = NativeFrameClock()
     let consent = NativeFrameConsent()
     let effects = NativeFrameEffects()
-    let policy = AuthorityPolicy(bridge: .init(teamIdentifier: "synthetic-native-frame", signingIdentifier: "bridge"),
+    let policy = AuthorityPolicy(appleIntegration: .init(teamIdentifier: "synthetic-native-frame", signingIdentifier: "apple"),
         owner: .init(teamIdentifier: "synthetic-native-frame", signingIdentifier: "owner"), accountIDs: [],
-        capabilities: Set(IntegrationScope.allCases.map(\.rawValue)), ownerAuthenticationAge: 30,
-        appleIntegration: .init(teamIdentifier: "synthetic-native-frame", signingIdentifier: "apple"))
+        capabilities: Set(IntegrationScope.allCases.map(\.rawValue)), ownerAuthenticationAge: 30)
     var writerPath: String { directory.appendingPathComponent("writer.lock").path }
     var securityWrites: Int { operations.addCount + operations.updateCount }
     var keyReads: Int {
@@ -382,8 +379,7 @@ private final class NativeFrameFixture: Sendable {
         let identity: SignedPeerIdentity
         switch channel {
         case .owner: identity = policy.owner
-        case .integration: identity = policy.bridge
-        case .appleAutomation: identity = try #require(policy.appleIntegration)
+        case .appleAutomation: identity = policy.appleIntegration
         }
         return try await hosts.handlers(channel).connect(connectionID: UUID().uuidString, peer: .init(identity: identity, signatureValidated: true))
     }
@@ -399,7 +395,7 @@ private final class NativeFrameFixture: Sendable {
         #expect(enabled.availability == .enabled)
         return wallet
     }
-    func enroll(_ wallet: WalletScope, client: OwnerControlClient, profile: IntegrationPeerProfile = .mcp) async throws -> OwnerIssuedCredential {
+    func enroll(_ wallet: WalletScope, client: OwnerControlClient, profile: IntegrationPeerProfile = .appleAutomation) async throws -> OwnerIssuedCredential {
         let request = try EnrollmentRequest(wallet: wallet, integrationID: "native-frame-\(profile.rawValue)",
             accountIDs: [NativeFrameSeeds.accountID], scopes: IntegrationScope.allCases, peerProfile: profile)
         guard case .enrollIntegration(let issued) = try await client.call(.enrollIntegration(request)) else { throw NativeFrameFailure.result }

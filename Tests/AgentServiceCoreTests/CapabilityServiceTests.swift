@@ -123,17 +123,15 @@ private struct CapabilityFixture {
     let account: AccountScope
     static func make(scopes: [IntegrationScope] = IntegrationScope.allCases, snapshot: Bool = false,
                      approvalRequired: Bool = true, integrationID: String = "integration-distinct",
-                     peerProfile: IntegrationPeerProfile = .mcp) throws -> Self {
+                     peerProfile: IntegrationPeerProfile = .appleAutomation) throws -> Self {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("capability-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let journal = try SQLiteJournal(path: directory.appendingPathComponent("state.sqlite").path)
         let anchor = CapabilityAnchor()
         let credential = Data(repeating: 0x34, count: 32)
-        let bridge = SignedPeerIdentity(teamIdentifier: "synthetic-team", signingIdentifier: "bridge")
         let ownerIdentity = SignedPeerIdentity(teamIdentifier: "synthetic-team", signingIdentifier: "owner")
-        let policy = AuthorityPolicy(bridge: bridge, owner: ownerIdentity, accountIDs: ["account"],
-            capabilities: Set(IntegrationScope.allCases.map(\.rawValue)), ownerAuthenticationAge: 100,
-            appleIntegration: peerProfile == .appleAutomation ? ownerIdentity : nil)
+        let policy = AuthorityPolicy(appleIntegration: ownerIdentity, owner: ownerIdentity, accountIDs: ["account"],
+            capabilities: Set(IntegrationScope.allCases.map(\.rawValue)), ownerAuthenticationAge: 100)
         let ledger = AuthorizationLedger(walletID: "wallet", network: "mainnet", generation: 1,
             grants: [GrantRecord(id: "grant-distinct", integrationID: integrationID, accountIDs: ["account"],
                 capabilities: scopes.map(\.rawValue), credentialDigest: paymentDigest(credential), credentialGeneration: 1,
@@ -148,7 +146,7 @@ private struct CapabilityFixture {
         try journal.write(state); try anchor.write(.init(committed: state.reference()))
         let continuity = ContinuityCoordinator(database: journal, anchor: anchor)
         let authority = try ServiceAuthority(continuity: continuity, policy: policy)
-        let peer = PeerEvidence(identity: peerProfile == .mcp ? bridge : ownerIdentity, signatureValidated: true)
+        let peer = PeerEvidence(identity: ownerIdentity, signatureValidated: true)
         let owner = OwnerAuthenticationEvidence(peer: .init(identity: ownerIdentity, signatureValidated: true),
             authenticationSucceeded: true, authenticatedAt: 1_000)
         let session = try authority.authenticate(connectionID: "connection", peer: peer, credential: credential, now: 1_000)
@@ -522,6 +520,43 @@ private struct AppleCapabilityHost: AgentAutomationAccess {
         return CapabilityConnectionContext(session: session, connectionID: connectionID, peer: fixture.context.peer)
     }
 }
+
+@Test(arguments: [false, true])
+func appleAccountInspectionWithReadOnlyGrantPreservesCachedState(hasSnapshot: Bool) async throws {
+    let f = try CapabilityFixture.make(scopes: [.read], snapshot: hasSnapshot, peerProfile: .appleAutomation)
+    defer { f.close() }
+    let reader = AgentAutomationReader(access: try AppleCapabilityHost(f))
+    let before = try f.continuity.inspect { $0 }
+    let accounts = try await reader.accounts()
+    #expect(accounts.count == 1)
+    let account = try #require(accounts.first)
+    #expect(account.network == "mainnet")
+
+    let initial = try await reader.inspect(accountID: account.id)
+    let repeated = try await reader.inspect(accountID: account.id)
+    #expect(repeated.id == initial.id)
+    for snapshot in [initial, repeated] {
+        #expect(snapshot.account?.id == account.id && snapshot.account?.network == "mainnet")
+        #expect(snapshot.balanceAvailable == hasSnapshot)
+        #expect(snapshot.amountSatoshis == (hasSnapshot ? 6_000 : nil))
+        #expect(snapshot.fresh == (hasSnapshot ? true : nil))
+        #expect(snapshot.complete == (hasSnapshot ? true : nil))
+        #expect(snapshot.observedAt == (hasSnapshot ? 1_000 : nil))
+        #expect(snapshot.chainTip == (hasSnapshot ? "opaque-tip-hash" : nil))
+        #expect(snapshot.readiness == (hasSnapshot ? "unavailable" : "blocked"))
+        #expect(snapshot.blockers == (hasSnapshot ? [] : ["staleSnapshot"]))
+    }
+
+    // Disclosure may maintain the security ledger, but never starts an account effect or changes custody.
+    let after = try f.continuity.inspect { $0 }
+    #expect(f.effects.counts == [0, 0, 0, 0, 0, 0])
+    #expect(after.custody == before.custody)
+    #expect(after.requests == before.requests)
+    #expect(after.allocations == before.allocations)
+    #expect(after.payments == before.payments)
+    #expect(after.publicSnapshots == before.publicSnapshots)
+}
+
 private actor AppleCapabilityRequests: AgentAutomationRequestStore {
     private var rows: [String: RetainedAgentAutomationRequest] = [:]
     var count: Int { rows.count }

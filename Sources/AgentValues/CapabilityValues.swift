@@ -304,7 +304,7 @@ public enum CapabilityCall: Sendable, Equatable {
     }
 }
 
-/// This service envelope is independent of the MCP protocol version. It carries no caller-asserted role or approval.
+/// This service envelope is independent of Apple framework metadata. It carries no caller-asserted role or approval.
 public struct CapabilityRequest: Codable, Sendable, Equatable {
     public let protocolVersion: Int
     public let call: CapabilityCall

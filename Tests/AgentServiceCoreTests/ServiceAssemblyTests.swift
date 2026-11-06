@@ -15,35 +15,29 @@ struct ServiceAssemblyTests {
         let assembly = try f.fresh()
         try await assembly.start()
         #expect(await assembly.phase == .running)
-        #expect(f.hosts.channels == [.owner, .integration, .appleAutomation])
+        #expect(f.hosts.channels == [.owner, .appleAutomation])
         let owner = try await f.connect(.owner)
-        let bridge = try await f.connect(.integration)
+        let bridge = try await f.connect(.appleAutomation)
         await #expect(throws: (any Error).self) {
-            try await f.handlers(.integration).authenticate(Data(repeating: 1, count: 32), connection: bridge)
+            try await f.handlers(.appleAutomation).authenticate(Data(repeating: 1, count: 32), connection: bridge)
         }
         await #expect(throws: (any Error).self) {
-            try await f.handlers(.integration).connect(connectionID: "wrong-role", peer: f.peer(.owner))
+            try await f.handlers(.appleAutomation).connect(connectionID: "wrong-role", peer: f.peer(.owner))
         }
         let wallet = try await f.createEnabled(owner)
-        let mcp = try await f.enroll(wallet, owner: owner)
-        let apple = try await f.enroll(wallet, owner: owner, profile: .appleAutomation)
-        try await f.handlers(.integration).authenticate(mcp.credential.withBytes { $0 }, connection: bridge)
-        let automation = try await f.connect(.appleAutomation)
         await #expect(throws: (any Error).self) {
-            try await f.handlers(.appleAutomation).authenticate(mcp.credential.withBytes { $0 }, connection: automation)
+            try await f.enroll(wallet, owner: owner, profile: .mcp)
         }
-        try await f.handlers(.appleAutomation).authenticate(apple.credential.withBytes { $0 }, connection: automation)
-        for channel in [NativeChannel.integration, .appleAutomation] {
-            let connection = channel == .integration ? bridge : automation
-            guard case .listWallets(let page) = try await f.capability(.listWallets(PageRequest()),
-                connection: connection, channel: channel) else { throw AssemblyFailure.unexpectedResult }
-            #expect(page.items.map(\.scope) == [wallet])
-        }
+        let apple = try await f.enroll(wallet, owner: owner)
+        try await f.handlers(.appleAutomation).authenticate(apple.credential.withBytes { $0 }, connection: bridge)
+        guard case .listWallets(let page) = try await f.capability(.listWallets(PageRequest()),
+            connection: bridge) else { throw AssemblyFailure.unexpectedResult }
+        #expect(page.items.map(\.scope) == [wallet])
         await #expect(throws: (any Error).self) {
             try await f.handlers(.owner).owner(.init(call: .status), connection: bridge, consent: f.consent)
         }
         await #expect(throws: (any Error).self) {
-            try await f.handlers(.appleAutomation).capability(.init(call: .listWallets(PageRequest())), connection: bridge)
+            try await f.handlers(.appleAutomation).capability(.init(call: .listWallets(PageRequest())), connection: owner)
         }
         let account = try AccountScope(wallet: wallet, accountID: "assembly-account")
         guard case .synchronizeAccount(let sync) = try await f.capability(.synchronizeAccount(
@@ -75,7 +69,7 @@ struct ServiceAssemblyTests {
         }
         try await assemblyEventually { try f.state().allocations.first?.issuedHighWater == 0 }
         let original = try f.state()
-        let oldHandlers = try f.handlers(.integration)
+        let oldHandlers = try f.handlers(.appleAutomation)
         let custody = try #require(original.custody)
         #expect(f.seeds.generated == 1 && f.seeds.keys == 1)
         await assembly.shutdown()
@@ -92,15 +86,15 @@ struct ServiceAssemblyTests {
         guard case .status(let status) = try await f.owner(.status, connection: newOwner) else {
             throw AssemblyFailure.unexpectedResult
         }
-        let expectedGrants = [mcp.grant.selector, apple.grant.selector].sorted { $0.grantID < $1.grantID }
+        let expectedGrants = [apple.grant.selector]
         #expect(status.wallet == wallet && status.grants.map(\.selector) == expectedGrants)
         await #expect(throws: (any Error).self) {
             try await f.owner(.createWallet(network: .mainnet), connection: newOwner)
         }
-        let newBridge = try await f.connect(.integration)
-        try await f.handlers(.integration).authenticate(mcp.credential.withBytes { $0 }, connection: newBridge)
+        let newBridge = try await f.connect(.appleAutomation)
+        try await f.handlers(.appleAutomation).authenticate(apple.credential.withBytes { $0 }, connection: newBridge)
         await #expect(throws: (any Error).self) {
-            try await f.handlers(.integration).capability(.init(call: .listWallets(PageRequest())), connection: bridge)
+            try await f.handlers(.appleAutomation).capability(.init(call: .listWallets(PageRequest())), connection: bridge)
         }
         guard case .getOperation(.receive(let retained)) = try await f.capability(.getOperation(.operation(
             OperationSelector(account: account, operationID: receive.identity.selector.operationID))), connection: newBridge) else {
@@ -173,13 +167,13 @@ struct ServiceAssemblyTests {
         let wallet = try WalletScope(walletID: custody.walletID, network: .mainnet)
         _ = try await f.owner(.enableWallet(wallet), connection: owner)
         let issued = try await f.enroll(wallet, owner: owner)
-        let first = try await f.connect(.integration), second = try await f.connect(.integration)
+        let first = try await f.connect(.appleAutomation), second = try await f.connect(.appleAutomation)
         let wrappingReads = f.operations.wrappingKeyReads
         let firstAuthentication = Task {
-            try await f.handlers(.integration).authenticate(issued.credential.withBytes { $0 }, connection: first)
+            try await f.handlers(.appleAutomation).authenticate(issued.credential.withBytes { $0 }, connection: first)
         }
         let secondAuthentication = Task {
-            try await f.handlers(.integration).authenticate(issued.credential.withBytes { $0 }, connection: second)
+            try await f.handlers(.appleAutomation).authenticate(issued.credential.withBytes { $0 }, connection: second)
         }
         // Each auth has passed its owned-custody read and is waiting on the still-paused
         // factory. This proves overlap rather than merely launching two later callers.
@@ -325,8 +319,8 @@ struct ServiceAssemblyTests {
         let owner = try await f.connect(.owner)
         let wallet = try await f.createEnabled(owner)
         let issued = try await f.enroll(wallet, owner: owner)
-        let bridge = try await f.connect(.integration)
-        try await f.handlers(.integration).authenticate(issued.credential.withBytes { $0 }, connection: bridge)
+        let bridge = try await f.connect(.appleAutomation)
+        try await f.handlers(.appleAutomation).authenticate(issued.credential.withBytes { $0 }, connection: bridge)
         let account = try AccountScope(wallet: wallet, accountID: "assembly-account")
         let gate: AssemblyGate
         switch background {
@@ -393,8 +387,8 @@ struct ServiceAssemblyTests {
         let owner = try await f.connect(.owner)
         let wallet = try await f.createEnabled(owner)
         let issued = try await f.enroll(wallet, owner: owner)
-        let bridge = try await f.connect(.integration)
-        try await f.handlers(.integration).authenticate(issued.credential.withBytes { $0 }, connection: bridge)
+        let bridge = try await f.connect(.appleAutomation)
+        try await f.handlers(.appleAutomation).authenticate(issued.credential.withBytes { $0 }, connection: bridge)
         let account = try AccountScope(wallet: wallet, accountID: "assembly-account")
         guard case .preparePayment(let prepared) = try await f.capability(.preparePayment(f.payment(account)), connection: bridge) else {
             throw AssemblyFailure.unexpectedResult
@@ -500,12 +494,12 @@ private enum AssemblyBindingOutcome: Equatable, Sendable { case stop, failure }
 private enum AssemblyBackground: Equatable, Sendable { case preparation, receive, address }
 private enum AssemblyRelayStage: Equatable, Sendable { case handoffReturn, result }
 private enum AssemblyStartFailure: CaseIterable, Equatable, Sendable {
-    case integrationFactory, integrationActivation, appleFactory, appleActivation
+    case ownerFactory, ownerActivation, appleFactory, appleActivation
     var channel: NativeChannel {
-        switch self { case .integrationFactory, .integrationActivation: .integration; default: .appleAutomation }
+        switch self { case .ownerFactory, .ownerActivation: .owner; default: .appleAutomation }
     }
-    var factory: Bool { self == .integrationFactory || self == .appleFactory }
-    var expectedFactories: [NativeChannel] { channel == .integration ? [.owner, .integration] : [.owner, .integration, .appleAutomation] }
+    var factory: Bool { self == .ownerFactory || self == .appleFactory }
+    var expectedFactories: [NativeChannel] { channel == .owner ? [.owner] : [.owner, .appleAutomation] }
     var constructedHosts: Int { expectedFactories.count - (factory ? 1 : 0) }
 }
 
@@ -519,10 +513,9 @@ private final class AssemblyFixture: Sendable {
     let liveState = AssemblyLiveState()
     let consent = AssemblyConsent()
     let hosts: AssemblyHosts
-    let policy = AuthorityPolicy(bridge: .init(teamIdentifier: "synthetic", signingIdentifier: "bridge"),
+    let policy = AuthorityPolicy(appleIntegration: .init(teamIdentifier: "synthetic", signingIdentifier: "apple"),
         owner: .init(teamIdentifier: "synthetic", signingIdentifier: "owner"), accountIDs: [],
-        capabilities: Set(IntegrationScope.allCases.map(\.rawValue)), ownerAuthenticationAge: 30,
-        appleIntegration: .init(teamIdentifier: "synthetic", signingIdentifier: "apple"))
+        capabilities: Set(IntegrationScope.allCases.map(\.rawValue)), ownerAuthenticationAge: 30)
     init(failure: AssemblyStartFailure? = nil) {
         hosts = AssemblyHosts(failure: failure)
         effects = AssemblyEffects(clock: clock)
@@ -562,8 +555,8 @@ private final class AssemblyFixture: Sendable {
     }
     func peer(_ channel: NativeChannel) -> PeerEvidence {
         let identity: SignedPeerIdentity
-        switch channel { case .owner: identity = policy.owner; case .integration: identity = policy.bridge
-        case .appleAutomation: identity = policy.appleIntegration! }
+        switch channel { case .owner: identity = policy.owner
+        case .appleAutomation: identity = policy.appleIntegration }
         return .init(identity: identity, signatureValidated: true)
     }
     func handlers(_ channel: NativeChannel) throws -> ServiceEndpointHandlers { try hosts.handlers(channel) }
@@ -574,7 +567,7 @@ private final class AssemblyFixture: Sendable {
         try await handlers(.owner).owner(.init(call: call), connection: connection, consent: consent).result
     }
     func capability(_ call: CapabilityCall, connection: ServiceConnection,
-                    channel: NativeChannel = .integration) async throws -> CapabilityResult {
+                    channel: NativeChannel = .appleAutomation) async throws -> CapabilityResult {
         try await handlers(channel).capability(.init(call: call), connection: connection).result
     }
     func createEnabled(_ connection: ServiceConnection) async throws -> WalletScope {
@@ -585,7 +578,7 @@ private final class AssemblyFixture: Sendable {
         return wallet
     }
     func enroll(_ wallet: WalletScope, owner: ServiceConnection,
-                profile: IntegrationPeerProfile = .mcp) async throws -> OwnerIssuedCredential {
+                profile: IntegrationPeerProfile = .appleAutomation) async throws -> OwnerIssuedCredential {
         let request = try EnrollmentRequest(wallet: wallet, integrationID: "assembly-\(profile.rawValue)",
             accountIDs: ["assembly-account"], scopes: IntegrationScope.allCases, peerProfile: profile)
         guard case .enrollIntegration(let credential) = try await self.owner(.enrollIntegration(request), connection: owner) else {

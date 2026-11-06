@@ -12,7 +12,7 @@ private final class IntegrityAnchor: ContinuityAnchorStore, @unchecked Sendable 
 
 private func integrityStore() async throws -> (DurableWalletStore, SQLiteJournal) {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    let policy = AuthorityPolicy(bridge: .init(teamIdentifier: "test", signingIdentifier: "bridge"),
+    let policy = AuthorityPolicy(appleIntegration: .init(teamIdentifier: "test", signingIdentifier: "bridge"),
         owner: .init(teamIdentifier: "test", signingIdentifier: "owner"), accountIDs: [], capabilities: ["read"],
         ownerAuthenticationAge: 30)
     let store = try DurableWalletStore(directory: directory, anchor: IntegrityAnchor(), policy: policy)

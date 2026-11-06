@@ -25,7 +25,7 @@ private func authorityFixture() throws -> (ServiceAuthority, ContinuityCoordinat
         mode: .enabled, history: .complete)
     let db = AuthorityDatabase(state); let anchor = try AuthorityAnchor(state)
     let continuity = ContinuityCoordinator(database: db, anchor: anchor)
-    let policy = AuthorityPolicy(bridge: bridgeID, owner: ownerID, accountIDs: ["account"],
+    let policy = AuthorityPolicy(appleIntegration: bridgeID, owner: ownerID, accountIDs: ["account"],
                                 capabilities: ["read", "prepare"], ownerAuthenticationAge: 20)
     return (try ServiceAuthority(continuity: continuity, policy: policy), continuity, db, anchor,
         OwnerAuthenticationEvidence(peer: PeerEvidence(identity: ownerID, signatureValidated: true),
@@ -147,7 +147,7 @@ private func observedExpirationSurvivesRestartAndAnEarlierClock(_ observation: E
         try service.expire(now: 12)
     }
     let restarted = ContinuityCoordinator(database: database, anchor: anchor)
-    let policy = AuthorityPolicy(bridge: peer.identity!, owner: owner.peer.identity!, accountIDs: ["account"],
+    let policy = AuthorityPolicy(appleIntegration: peer.identity!, owner: owner.peer.identity!, accountIDs: ["account"],
                                 capabilities: ["read", "prepare"], ownerAuthenticationAge: 20)
     let restored = try ServiceAuthority(continuity: restarted, policy: policy)
     try restored.expire(now: 10)

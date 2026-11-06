@@ -8,13 +8,12 @@ import Foundation
 public struct NativeClientFactory: Sendable {
     private let deployment: (any NativeDeploymentProvider)?
     public init(deployment: (any NativeDeploymentProvider)? = nil) { self.deployment = deployment }
-    public func integrationTransport(credential: Data, peerProfile: IntegrationPeerProfile = .mcp) throws -> NativeIntegrationTransport {
-        guard let deployment, credential.count == 32 else { throw ClientFailure.unavailable }
+    public func integrationTransport(credential: Data, peerProfile: IntegrationPeerProfile = .appleAutomation) throws -> NativeIntegrationTransport {
+        guard peerProfile == .appleAutomation, let deployment, credential.count == 32 else { throw ClientFailure.unavailable }
         try deployment.requireQualifiedPrerequisites()
         let policy = try deployment.deployment()
-        guard peerProfile != .appleAutomation || policy.appleIntegrationMachService != nil else { throw ClientFailure.unavailable }
         return NativeIntegrationTransport(deployment: deployment, policy: policy, credential: credential,
-            channel: peerProfile == .mcp ? .integration : .appleAutomation)
+            channel: .appleAutomation)
     }
     public func ownerTransport(consent: any NativeWalletConsentProvider) throws -> NativeOwnerTransport {
         guard let deployment else { throw ClientFailure.unavailable }

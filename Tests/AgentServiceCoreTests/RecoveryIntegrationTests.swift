@@ -287,7 +287,7 @@ private struct RecoveryFixture {
         continuity = ContinuityCoordinator(database: database, anchor: anchor)
         let ownerID = SignedPeerIdentity(teamIdentifier: "synthetic", signingIdentifier: "owner")
         let bridgeID = SignedPeerIdentity(teamIdentifier: "synthetic", signingIdentifier: "bridge")
-        policy = AuthorityPolicy(bridge: bridgeID, owner: ownerID, accountIDs: ["account"],
+        policy = AuthorityPolicy(appleIntegration: bridgeID, owner: ownerID, accountIDs: ["account"],
             capabilities: ["read", "prepare", "submit", "cancel", "receive", "sync"], ownerAuthenticationAge: 1_000)
         owner = OwnerAuthenticationEvidence(peer: PeerEvidence(identity: ownerID, signatureValidated: true),
             authenticationSucceeded: true, authenticatedAt: 1_000)

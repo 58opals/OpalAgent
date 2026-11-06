@@ -22,13 +22,11 @@ final class NativeServiceEndpoint: NSObject, NSXPCListenerDelegate, ServiceEndpo
         try deployment.requireQualifiedPrerequisites()
         let configured = try deployment.deployment()
         guard handlers.channel == channel,
-              authorityPolicy.bridge == SignedPeerIdentity(teamIdentifier: configured.bridge.teamIdentifier, signingIdentifier: configured.bridge.signingIdentifier),
               authorityPolicy.owner == SignedPeerIdentity(teamIdentifier: configured.wallet.teamIdentifier, signingIdentifier: configured.wallet.signingIdentifier) else {
             throw NativeIPCFailure.untrustedPeer
         }
         if channel == .appleAutomation {
-            guard configured.appleIntegrationMachService != nil,
-                  authorityPolicy.appleIntegration == SignedPeerIdentity(teamIdentifier: configured.wallet.teamIdentifier,
+            guard authorityPolicy.appleIntegration == SignedPeerIdentity(teamIdentifier: configured.wallet.teamIdentifier,
                       signingIdentifier: configured.wallet.signingIdentifier) else { throw NativeIPCFailure.untrustedPeer }
         }
         self.deployment = deployment; self.configured = configured; self.channel = channel

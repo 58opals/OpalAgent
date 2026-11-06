@@ -79,7 +79,7 @@ private final class MemoryAnchor: ContinuityAnchorStore, @unchecked Sendable {
 
 private func fixture() -> CanonicalState {
     let grant = GrantRecord(id: "grant", integrationID: "integration", accountIDs: ["account"],
-                            capabilities: ["pay"], credentialDigest: Data([1, 2]),
+                            capabilities: ["pay"], credentialDigest: Data(repeating: 1, count: 32),
                             credentialGeneration: 3, expiresAt: nil, revoked: false)
     var state = CanonicalState(installationID: "installation",
                                authorization: AuthorizationLedger(walletID: "wallet", network: "synthetic", generation: 3, grants: [grant]),

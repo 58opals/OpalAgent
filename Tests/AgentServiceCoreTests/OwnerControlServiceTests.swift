@@ -123,7 +123,7 @@ private final class OwnerEndpointFixture: @unchecked Sendable {
         journal = try SQLiteJournal(path: directory.appendingPathComponent("journal.sqlite").path)
         continuity = ContinuityCoordinator(database: journal, anchor: anchor)
         let owner = SignedPeerIdentity(teamIdentifier: "synthetic", signingIdentifier: "owner")
-        policy = AuthorityPolicy(bridge: .init(teamIdentifier: "synthetic", signingIdentifier: "bridge"), owner: owner,
+        policy = AuthorityPolicy(appleIntegration: .init(teamIdentifier: "synthetic", signingIdentifier: "bridge"), owner: owner,
             accountIDs: ["owner-account"], capabilities: ["read", "sync", "receive", "prepare", "submit", "cancel"], ownerAuthenticationAge: 30)
         connection = OwnerConnectionContext(connectionID: "owner-connection", peer: .init(identity: owner, signatureValidated: true))
         consent = OwnerTestConsent(clock); boundary = OwnerTestBoundary(clock)
@@ -154,7 +154,7 @@ private final class OwnerEndpointFixture: @unchecked Sendable {
     func prepare(_ account: AccountScope, session: AuthorizationSession, key: String) async throws -> OperationSelector {
         let script = Data([0x76, 0xa9, 0x14]) + Data(repeating: 1, count: 20) + Data([0x88, 0xac])
         let result = try await engine.prepare(PaymentRequest(accountID: account.accountID, network: "mainnet", requestKey: key,
-            destinationScript: script, amount: 1_000), session: session, connectionID: "bridge", peer: .init(identity: policy.bridge, signatureValidated: true))
+            destinationScript: script, amount: 1_000), session: session, connectionID: "bridge", peer: .init(identity: policy.appleIntegration, signatureValidated: true))
         let id = result.payment.id
         let deadline = ContinuousClock.now + .seconds(5)
         while ContinuousClock.now < deadline {
@@ -173,7 +173,7 @@ private final class OwnerEndpointFixture: @unchecked Sendable {
     #expect(empty.wallet == nil && empty.custody == .absent)
     _ = try await f.call(.inspectRecovery)
     #expect(f.consent.observedPurposes.isEmpty)
-    let bridge = OwnerConnectionContext(connectionID: "bridge", peer: .init(identity: f.policy.bridge, signatureValidated: true))
+    let bridge = OwnerConnectionContext(connectionID: "bridge", peer: .init(identity: f.policy.appleIntegration, signatureValidated: true))
     await #expect(throws: ServiceProblem(.unavailable)) {
         try await f.service.send(OwnerControlRequest(call: .createWallet(network: .mainnet)), connection: bridge)
     }
@@ -200,15 +200,15 @@ private final class OwnerEndpointFixture: @unchecked Sendable {
     let issued = try await f.enroll(wallet)
     let authority = try f.authorities.get(f.continuity, f.policy)
     let credential = issued.credential.withBytes { $0 }
-    _ = try authority.authenticate(connectionID: "old", peer: .init(identity: f.policy.bridge, signatureValidated: true), credential: credential, now: 1_000)
+    _ = try authority.authenticate(connectionID: "old", peer: .init(identity: f.policy.appleIntegration, signatureValidated: true), credential: credential, now: 1_000)
     guard case .rotateGrant(let rotated) = try await f.call(.rotateGrant(issued.grant.selector)) else { throw PaymentFailure.unavailable }
     #expect(rotated.grant.credentialGeneration == 2)
     #expect(throws: AuthorizationFailure.invalidCredential) {
-        try authority.authenticate(connectionID: "old-reconnect", peer: .init(identity: f.policy.bridge, signatureValidated: true), credential: credential, now: 1_000)
+        try authority.authenticate(connectionID: "old-reconnect", peer: .init(identity: f.policy.appleIntegration, signatureValidated: true), credential: credential, now: 1_000)
     }
     _ = try await f.call(.revokeGrant(rotated.grant.selector))
     #expect(throws: AuthorizationFailure.revoked) {
-        try authority.authenticate(connectionID: "revoked", peer: .init(identity: f.policy.bridge, signatureValidated: true),
+        try authority.authenticate(connectionID: "revoked", peer: .init(identity: f.policy.appleIntegration, signatureValidated: true),
             credential: rotated.credential.withBytes { $0 }, now: 1_000)
     }
     guard case .exportRecoveryMaterial(let material) = try await f.call(.exportRecoveryMaterial(wallet)) else { throw PaymentFailure.unavailable }
@@ -229,7 +229,7 @@ private final class OwnerEndpointFixture: @unchecked Sendable {
     let (wallet, account) = try await f.createEnabled()
     let issued = try await f.enroll(wallet)
     let authority = try f.authorities.get(f.continuity, f.policy)
-    let peer = PeerEvidence(identity: f.policy.bridge, signatureValidated: true)
+    let peer = PeerEvidence(identity: f.policy.appleIntegration, signatureValidated: true)
     let session = try authority.authenticate(connectionID: "bridge", peer: peer, credential: issued.credential.withBytes { $0 }, now: 1_000)
     _ = try await f.call(.setApprovalPolicy(ApprovalPolicyRequest(wallet: wallet, expectedRevision: 1, approvalRequired: true)))
     await #expect(throws: ServiceProblem(.staleContext)) {
@@ -359,7 +359,7 @@ private struct OwnerTestArchive: OwnerRecoveryArchiveProvider {
     guard case .rotateGrant(let replacement) = try await f.call(.rotateGrant(grant.selector)) else { throw PaymentFailure.unavailable }
     #expect(replacement.grant.credentialGeneration == 2)
     let authority = try f.authorities.get(f.continuity, f.policy)
-    let session = try authority.authenticate(connectionID: "replacement", peer: .init(identity: f.policy.bridge, signatureValidated: true),
+    let session = try authority.authenticate(connectionID: "replacement", peer: .init(identity: f.policy.appleIntegration, signatureValidated: true),
         credential: replacement.credential.withBytes { $0 }, now: f.clock.read().wall)
     #expect(session.principal.grantID == grant.selector.grantID)
 }

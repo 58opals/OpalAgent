@@ -62,7 +62,7 @@ struct NewWalletProvisioningIntegrationTests {
         defer { fixture.remove() }
         let control = try fixture.creation().ownerControl(policy: provisioningPolicy)
         let forged = OwnerAuthenticationEvidence(
-            peer: PeerEvidence(identity: provisioningPolicy.bridge, signatureValidated: true),
+            peer: PeerEvidence(identity: provisioningPolicy.appleIntegration, signatureValidated: true),
             authenticationSucceeded: true, authenticatedAt: 10)
 
         await #expect(throws: AuthorizationFailure.untrustedPeer) {
@@ -315,7 +315,7 @@ private let provisioningAnchorService = "com.58opals.OpalAgent.continuityanchor"
 private let provisioningKey = Data(repeating: 7, count: 32)
 private let provisioningMnemonic = Data("disposable synthetic provisioning fixture".utf8)
 private let provisioningPolicy = AuthorityPolicy(
-    bridge: SignedPeerIdentity(teamIdentifier: "synthetic", signingIdentifier: "bridge"),
+    appleIntegration: SignedPeerIdentity(teamIdentifier: "synthetic", signingIdentifier: "bridge"),
     owner: SignedPeerIdentity(teamIdentifier: "synthetic", signingIdentifier: "owner"),
     accountIDs: [], capabilities: [], ownerAuthenticationAge: 20)
 private let provisioningOwner = OwnerAuthenticationEvidence(

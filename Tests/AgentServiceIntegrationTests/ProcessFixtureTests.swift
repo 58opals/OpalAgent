@@ -1,87 +1,47 @@
 import AgentClient
-import AgentMCP
 import AgentNativeIPC
 import AgentValues
 import CryptoKit
 import Darwin
 import Foundation
-import AgentMCPTestSupport
 import Security
 import Testing
-@testable import AgentProtocolFixture
+@testable import AgentServiceFixture
 @testable import AgentServiceCore
-
-private enum FixtureLaunchMode {
-    case controlled
-    case ordinary(directory: URL, trace: URL)
-}
-private enum FixtureStdioClosure: String, CaseIterable {
-    case stdinEOF, unterminatedStdinEOF, stdoutLoss
-}
 
 private final class OwnedFixtureChild: @unchecked Sendable {
     let pid: pid_t
-    private let controlSocket: FixtureControlSocket?
-    var control: FixtureControlSocket {
-        get throws {
-            guard let controlSocket else { throw WireFixtureFailure.invalidReply }
-            return controlSocket
-        }
-    }
-    let input: Int32
-    let output: Int32
+    let control: FixtureControlSocket
     private let lock = NSLock()
     private var joined = false
-    private var inputClosed = false
-    private var outputClosed = false
     private var events: [FixtureControlMessage] = []
     private var consentNonces = Set<UUID>()
-    private static let eventKinds: Set<String> = ["relayEntered", "phaseReached", "admissionClosed", "shutdownComplete", "assemblyDrained", "outputSendFailed"]
-    private init(pid: pid_t, control: FixtureControlSocket?, input: Int32, output: Int32) {
-        self.pid = pid; self.controlSocket = control; self.input = input; self.output = output
-    }
-    static func launch(executable: URL, mode: FixtureLaunchMode = .controlled) throws -> OwnedFixtureChild {
-        var sockets: [Int32] = [-1, -1], input: [Int32] = [-1, -1], output: [Int32] = [-1, -1]
-        var sourceFDs: [Int32] = [], transferred = Set<Int32>()
-        defer {
-            for fd in sockets + input + output + sourceFDs where fd >= 0 && !transferred.contains(fd) { Darwin.close(fd) }
-        }
-        let arguments: [String]
-        var targets: [Int32] = [STDIN_FILENO, STDOUT_FILENO]
-        switch mode {
-        case .controlled:
-            guard socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0 else { throw WireFixtureFailure.invalidReply }
-            arguments = [executable.path, "--test-control-fd", "3"]
-            targets.append(3)
-        case .ordinary(let directory, let trace):
-            arguments = [executable.path, "--state-directory", directory.path, "--scenario", "uncertain", "--trace-file", trace.path]
-        }
-        guard pipe(&input) == 0, pipe(&output) == 0 else { throw WireFixtureFailure.invalidReply }
-        // Sources >=10 keep file-action dup2 order independent of inherited descriptor numbering.
-        let sources = [input[0], output[1]] + (sockets[1] >= 0 ? [sockets[1]] : [])
-        for fd in sources {
-            let copy = fcntl(fd, F_DUPFD_CLOEXEC, 10)
-            guard copy >= 0 else { throw WireFixtureFailure.invalidReply }
-            sourceFDs.append(copy)
-        }
+    private static let eventKinds: Set<String> = ["relayEntered", "phaseReached", "admissionClosed", "shutdownComplete"]
+    private init(pid: pid_t, control: FixtureControlSocket) { self.pid = pid; self.control = control }
+    static func launch(executable: URL) throws -> OwnedFixtureChild {
+        var sockets: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0 else { throw ServiceFixtureFailure.invalidReply }
+        let control = try FixtureControlSocket(descriptor: sockets[0])
+        defer { Darwin.close(sockets[1]) }
+        // A source >=10 prevents dup2 ordering from aliasing the reserved child control descriptor.
+        let source = fcntl(sockets[1], F_DUPFD_CLOEXEC, 10)
+        guard source >= 0 else { throw ServiceFixtureFailure.invalidReply }
+        defer { Darwin.close(source) }
         var actions: posix_spawn_file_actions_t?
         var attributes: posix_spawnattr_t?
         posix_spawn_file_actions_init(&actions); posix_spawnattr_init(&attributes)
         defer { posix_spawn_file_actions_destroy(&actions); posix_spawnattr_destroy(&attributes) }
-        for (source, target) in zip(sourceFDs, targets) {
-            guard posix_spawn_file_actions_adddup2(&actions, source, target) == 0 else { throw WireFixtureFailure.invalidReply }
+        guard posix_spawn_file_actions_adddup2(&actions, source, 3) == 0 else { throw ServiceFixtureFailure.invalidReply }
+        for descriptor in [STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO] {
+            guard posix_spawn_file_actions_addopen(&actions, descriptor, "/dev/null", O_RDWR, 0) == 0 else { throw ServiceFixtureFailure.invalidReply }
         }
-        _ = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0)
         posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT))
-        let argvStrings = arguments.map { strdup($0) }
+        let argvStrings = [executable.path, "--test-control-fd", "3"].map { strdup($0) }
         let environment = ["PATH=/usr/bin:/bin", "TMPDIR=" + FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path].map { strdup($0) }
         defer { argvStrings.forEach { free($0) }; environment.forEach { free($0) } }
         var argv = argvStrings + [nil], env = environment + [nil], pid: pid_t = 0
-        let control = sockets[0] >= 0 ? try FixtureControlSocket(descriptor: sockets[0]) : nil
-        if control != nil { transferred.insert(sockets[0]) } // The socket object now owns this descriptor, including spawn failure.
-        guard posix_spawn(&pid, executable.path, &actions, &attributes, &argv, &env) == 0 else { throw WireFixtureFailure.invalidReply }
-        transferred.formUnion([input[1], output[0]])
-        return OwnedFixtureChild(pid: pid, control: control, input: input[1], output: output[0])
+        guard posix_spawn(&pid, executable.path, &actions, &attributes, &argv, &env) == 0 else { throw ServiceFixtureFailure.invalidReply }
+        return OwnedFixtureChild(pid: pid, control: control)
     }
     func bootstrap(_ ownership: FixtureProcessOwnership, resume: Bool, credential: Data? = nil, wallTime: Int64? = nil,
                    recoveryOnly: Bool = false) async throws -> FixtureControlMessage {
@@ -121,7 +81,7 @@ private final class OwnedFixtureChild: @unchecked Sendable {
         while true {
             let message = try FixtureControlSocket.message(await control.receiveAsync())
             if message.kind == kind && (phase == nil || message.phase == phase) { return message }
-            guard Self.eventKinds.contains(message.kind) else { throw WireFixtureFailure.invalidReply }
+            guard Self.eventKinds.contains(message.kind) else { throw ServiceFixtureFailure.invalidReply }
             lock.withLock { events.append(message) }
         }
     }
@@ -151,31 +111,22 @@ private final class OwnedFixtureChild: @unchecked Sendable {
         let reply = try await response(id: message.id); try #require(reply.kind != "problem"); return reply
     }
     func join(signal: Int32? = nil) async throws -> Int32 {
-        if let signal { guard kill(pid, signal) == 0 else { throw WireFixtureFailure.invalidReply } }
+        if let signal { guard kill(pid, signal) == 0 else { throw ServiceFixtureFailure.invalidReply } }
         let deadline = ContinuousClock.now + .seconds(5)
         while ContinuousClock.now < deadline {
             var status: Int32 = 0
             let result = waitpid(pid, &status, WNOHANG)
             if result == pid {
                 lock.withLock { joined = true }
-                controlSocket?.close()
+                control.close()
                 return status
             }
-            guard result == 0 || (result < 0 && errno == EINTR) else { throw WireFixtureFailure.invalidReply }
+            guard result == 0 || (result < 0 && errno == EINTR) else { throw ServiceFixtureFailure.invalidReply }
             try await Task.sleep(for: .milliseconds(5))
         }
-        throw WireFixtureFailure.deadline
+        throw ServiceFixtureFailure.deadline
     }
     func close() async throws -> Int32 { try control.send(FixtureControlMessage(kind: "close")); return try await join() }
-    /// Only the parent write end changes here; stdout and the independent control route stay open.
-    func closeInput() {
-        lock.withLock { guard !inputClosed else { return }; inputClosed = true; Darwin.close(input) }
-    }
-    /// The borrowed protocol reader must be joined before retiring only this parent read end.
-    func closeOutput() {
-        lock.withLock { guard !outputClosed else { return }; outputClosed = true; Darwin.close(output) }
-    }
-    func closePipes() { closeInput(); closeOutput() }
     func terminateIfRunning() async {
         if !lock.withLock({ joined }) { _ = try? await join(signal: SIGKILL) }
     }
@@ -193,86 +144,7 @@ private final class OwnedFixtureChild: @unchecked Sendable {
                 }
             }
         }
-        closePipes()
-    }
-}
-
-/// Gates and joins client writes before an OS stdio half-close or a final raw stimulus.
-/// Disconnect joins borrowed-FD activity without closing either parent pipe descriptor.
-private actor HalfClosingProcessTransport: MCPTransport {
-    private let child: OwnedFixtureChild
-    private let base: BoundedStdioTransport
-    private var clientSendsRetired = false
-    private var activeSends = 0
-    private var sendsDrained: CheckedContinuation<Void, Never>?
-    private var reader: Task<Void, Never>?
-    init(_ child: OwnedFixtureChild) {
-        self.child = child
-        base = BoundedStdioTransport(inputDescriptor: child.output, outputDescriptor: child.input)
-    }
-    func connect() async throws { try await base.connect() }
-    func send(_ data: Data) async throws {
-        guard !clientSendsRetired else { throw MCPTransportError.connectionClosed }
-        activeSends += 1
-        defer {
-            activeSends -= 1
-            if activeSends == 0 { sendsDrained?.resume(); sendsDrained = nil }
-        }
-        try await base.send(data)
-    }
-    func receive() -> AsyncThrowingStream<Data, any Error> {
-        let base = self.base
-        return AsyncThrowingStream { continuation in
-            let task = Task {
-                do {
-                    for try await bytes in await base.receive() {
-                        try Task.checkCancellation()
-                        continuation.yield(bytes)
-                    }
-                    continuation.finish()
-                } catch { continuation.finish(throwing: error) }
-            }
-            reader = task
-            continuation.onTermination = { _ in task.cancel() }
-        }
-    }
-    func retireClientSends() async {
-        clientSendsRetired = true
-        if activeSends > 0 { await withCheckedContinuation { sendsDrained = $0 } }
-    }
-    private func writeRaw(_ frame: Data) async throws {
-        try #require(clientSendsRetired && !frame.isEmpty && frame.count <= MCPBounds.inputBytes + 1)
-        let deadline = ContinuousClock.now + .seconds(5)
-        var offset = 0
-        while offset < frame.count {
-            try #require(ContinuousClock.now < deadline)
-            let count = frame.withUnsafeBytes { Darwin.write(child.input, $0.baseAddress!.advanced(by: offset), frame.count - offset) }
-            if count > 0 { offset += count }
-            else if count < 0 && [EAGAIN, EWOULDBLOCK, EINTR].contains(errno) { await Task.yield() }
-            else { throw WireFixtureFailure.invalidReply }
-        }
-    }
-    func finishInput(unterminatedFrame: Data? = nil) async throws {
-        guard !clientSendsRetired else { return }
-        await retireClientSends()
-        if let frame = unterminatedFrame {
-            try #require(!frame.isEmpty && frame.count <= MCPBounds.inputBytes && !frame.contains(10))
-            try await writeRaw(frame)
-        }
-        child.closeInput()
-    }
-    func sendRawPing() async throws {
-        let request: MCPValue = .object(["jsonrpc": .string("2.0"), "id": .string("stdout-loss-" + UUID().uuidString), "method": .string("ping")])
-        var frame = try JSONEncoder().encode(request)
-        try #require(!frame.contains(10))
-        frame.append(10)
-        try await writeRaw(frame)
-    }
-    func disconnect() async {
-        reader?.cancel()
-        await base.disconnect()
-        await reader?.value
-        reader = nil
+        control.close()
     }
 }
 
@@ -281,8 +153,8 @@ private final class FixtureTestBundle: NSObject {}
 /// SwiftPM builds this executable as a dependency of the test target. Without an explicit
 /// binding, use only its exact peer in the currently loaded package test-products directory.
 private func fixtureExecutable(environment: [String: String] = ProcessInfo.processInfo.environment) throws -> URL {
-    let path = environment["OPAL_AGENT_PROTOCOL_FIXTURE_EXECUTABLE"]
-    let expected = environment["OPAL_AGENT_PROTOCOL_FIXTURE_SHA256"]
+    let path = environment["OPAL_AGENT_SERVICE_FIXTURE_EXECUTABLE"]
+    let expected = environment["OPAL_AGENT_SERVICE_FIXTURE_SHA256"]
     guard (path == nil) == (expected == nil) else { throw FixtureFailure.invalidArguments }
     let url: URL
     if let path {
@@ -291,10 +163,10 @@ private func fixtureExecutable(environment: [String: String] = ProcessInfo.proce
         url = URL(fileURLWithPath: path)
     } else {
         let bundle = Bundle(for: FixtureTestBundle.self).bundleURL.resolvingSymlinksInPath()
-        guard ["OpalAgentPackageTests.xctest", "AgentProtocolIntegrationTests.xctest"].contains(bundle.lastPathComponent) else { throw FixtureFailure.fixtureUnavailable }
-        url = bundle.deletingLastPathComponent().appendingPathComponent("AgentProtocolFixture")
+        guard ["OpalAgentPackageTests.xctest", "AgentServiceIntegrationTests.xctest"].contains(bundle.lastPathComponent) else { throw FixtureFailure.fixtureUnavailable }
+        url = bundle.deletingLastPathComponent().appendingPathComponent("AgentServiceFixture")
     }
-    guard url.lastPathComponent == "AgentProtocolFixture" else { throw FixtureFailure.invalidArguments }
+    guard url.lastPathComponent == "AgentServiceFixture" else { throw FixtureFailure.invalidArguments }
     let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
     guard fd >= 0 else { throw FixtureFailure.fixtureUnavailable }
     let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -321,96 +193,59 @@ private func writerLeaseAvailable(_ ownership: FixtureProcessOwnership, identity
     try #require(errno == EWOULDBLOCK)
     return false
 }
-private func processCall(_ client: MCPTestClient, name: String, arguments: [String: MCPValue]) async throws -> WireReply {
-    let reply = try await client.callTool(name: name, arguments: arguments)
-    guard reply.content.count == 1, case let .text(text, _, _) = reply.content[0] else { throw WireFixtureFailure.invalidReply }
-    let fields = try JSONDecoder().decode([String: MCPValue].self, from: Data(text.utf8))
-    #expect(reply.structuredContent == .object(fields))
-    return WireReply(fields: fields, isError: reply.isError)
-}
-private func processAccount(_ account: AccountScope) throws -> MCPValue {
-    try JSONDecoder().decode(MCPValue.self, from: JSONEncoder().encode(account))
-}
-private func withProcessWire(_ child: OwnedFixtureChild, name: String,
-                            transport suppliedTransport: (any MCPTransport)? = nil,
-                            body: (MCPTestClient) async throws -> Void) async throws {
-    let client = MCPTestClient(name: name, version: "1")
-    do {
-        let transport: any MCPTransport = suppliedTransport ?? BoundedStdioTransport(inputDescriptor: child.output, outputDescriptor: child.input)
-        let initialized = try await client.connect(transport: transport)
-        #expect(initialized.protocolVersion == "2025-11-25")
-        try await body(client)
-        await client.disconnect() // Transport borrows FDs: join its reader/writer before closing them.
-        child.closePipes()
-    } catch {
-        await client.disconnect()
-        await child.terminateIfRunning(); child.closePipes()
-        throw error
+private struct ProcessCapabilityTransport: CapabilityTransport {
+    let child: OwnedFixtureChild
+    func send(_ request: CapabilityRequest) async throws -> CapabilityResponse {
+        let id = UUID()
+        var message = FixtureControlMessage(id: id, kind: "nativeCapability")
+        message.nativeFrame = try NativeWire.capabilityRequest(request, requestID: id)
+        try child.control.send(message)
+        let response = try await child.response(id: id)
+        return try NativeWire.decodeCapabilityResponse(try #require(response.nativeFrame), requestID: id)
     }
 }
-
-private actor DropCompletedReceiveReply: MCPTransport {
-    let base: BoundedStdioTransport
+private func withProcessService(_ child: OwnedFixtureChild,
+                                transport: (any CapabilityTransport)? = nil,
+                                body: (CapabilityClient) async throws -> Void) async throws {
+    do { try await body(CapabilityClient(transport: transport ?? ProcessCapabilityTransport(child: child))) }
+    catch { await child.terminateIfRunning(); throw error }
+}
+private actor DropCompletedReceiveReply: CapabilityTransport {
+    private let base: ProcessCapabilityTransport
     private var armed = false
-    private var target: MCPValue?
-    private var reader: Task<Void, Never>?
     private(set) var dropped = false
-    init(_ child: OwnedFixtureChild) { base = BoundedStdioTransport(inputDescriptor: child.output, outputDescriptor: child.input) }
+    init(_ child: OwnedFixtureChild) { base = ProcessCapabilityTransport(child: child) }
     func arm() { armed = true }
-    func connect() async throws { try await base.connect() }
-    func disconnect() async {
-        reader?.cancel()
-        await base.disconnect()
-        await reader?.value
-        reader = nil
-    }
-    func send(_ bytes: Data) async throws {
-        if armed, let message = try? JSONDecoder().decode([String: MCPValue].self, from: bytes),
-           message["method"]?.stringValue == "tools/call",
-           message["params"]?.objectValue?["name"]?.stringValue == "create_receive_request" {
-            target = message["id"]; armed = false
+    func send(_ request: CapabilityRequest) async throws -> CapabilityResponse {
+        let response = try await base.send(request)
+        if armed, case .createReceiveRequest(let value) = response.result, value.state == .allocated {
+            armed = false; dropped = true
+            throw ServiceFixtureFailure.responseLost
         }
-        try await base.send(bytes)
-    }
-    func receive() -> AsyncThrowingStream<Data, any Error> {
-        AsyncThrowingStream { continuation in
-            let task = Task {
-                do {
-                    for try await bytes in await base.receive() {
-                        if let target, !dropped,
-                           let message = try? JSONDecoder().decode([String: MCPValue].self, from: bytes),
-                           message["id"] == target, message["result"] != nil { dropped = true; continue }
-                        continuation.yield(bytes)
-                    }
-                    continuation.finish()
-                } catch { continuation.finish(throwing: error) }
-            }
-            reader = task
-            continuation.onTermination = { _ in task.cancel() }
-        }
+        return response
     }
 }
-private func paymentArguments(_ scope: AccountScope, key requestKey: String) throws -> [String: MCPValue] {
-    ["account": try processAccount(scope), "requestKey": .string(requestKey),
-     "destinationAddress": .string(FixtureRuntime.destination), "amountSatoshis": .string("10000")]
+private func paymentRequest(_ scope: AccountScope, key requestKey: String) throws -> PreparePaymentRequest {
+    try PreparePaymentRequest(account: scope, requestKey: RequestKey(requestKey),
+        destinationAddress: FixtureRuntime.destination, amountSatoshis: 10_000)
 }
-private func retainedLookup(_ scope: AccountScope, key requestKey: String, effect: String = "preparePayment") throws -> [String: MCPValue] {
-    ["account": try processAccount(scope), "effect": .string(effect), "requestKey": .string(requestKey)]
+private func retainedLookup(_ scope: AccountScope, key requestKey: String, effect: EffectKind = .preparePayment) throws -> OperationLookup {
+    .request(account: scope, effect: effect, key: try RequestKey(requestKey))
 }
-private func prepareProcessPayment(_ child: OwnedFixtureChild, _ client: MCPTestClient, scope: AccountScope, key requestKey: String) async throws -> String {
-    let prepared = try await processCall(client, name: "prepare_payment", arguments: paymentArguments(scope, key: requestKey))
+private func prepareProcessPayment(_ child: OwnedFixtureChild, _ client: CapabilityClient, scope: AccountScope, key requestKey: String) async throws -> String {
+    let prepared = try await serviceCall(client, .preparePayment(paymentRequest(scope, key: requestKey)))
     let id = try #require(prepared.operationID)
-    try await wireEventually("Actual Base preview must complete") {
-        try await processCall(client, name: "get_operation", arguments: retainedLookup(scope, key: requestKey)).operation["state"]?.stringValue == "prepared"
+    try await serviceEventually("Actual Base preview must complete") {
+        try await serviceCall(client, .getOperation(retainedLookup(scope, key: requestKey))).state == "prepared"
     }
     return id
 }
-private func settleUnknown(_ child: OwnedFixtureChild, _ client: MCPTestClient, scope: AccountScope, key requestKey: String, id: String) async throws {
-    _ = try await processCall(client, name: "submit_payment", arguments: ["account": try processAccount(scope), "operationID": .string(id)])
+private func settleUnknown(_ child: OwnedFixtureChild, _ client: CapabilityClient, scope: AccountScope, key requestKey: String, id: String) async throws {
+    _ = try await serviceCall(client, .submitPayment(OperationSelector(account: scope, operationID: id)))
     _ = try await child.event("relayEntered")
     _ = try await child.command("releaseRelay")
-    try await wireEventually("Entered transport must finish as unknown before the next command") {
-        try await processCall(client, name: "get_operation", arguments: retainedLookup(scope, key: requestKey)).operation["state"]?.stringValue == "uncertain"
+    try await serviceEventually("Entered transport must finish as unknown before the next command") {
+        try await serviceCall(client, .getOperation(retainedLookup(scope, key: requestKey))).state == "uncertain"
     }
 }
 
@@ -444,7 +279,7 @@ private func appendProcessProof(scenario: String, children: [(pid_t, UUID)], sna
     }
     var line = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]); line.append(10)
     let fd = Darwin.open(path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
-    guard fd >= 0 else { throw WireFixtureFailure.invalidReply }
+    guard fd >= 0 else { throw ServiceFixtureFailure.invalidReply }
     let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true); try file.write(contentsOf: line); try file.synchronize()
 }
 
@@ -455,33 +290,33 @@ private func appendProcessProof(scenario: String, children: [(pid_t, UUID)], sna
         let ready = try await first.bootstrap(ownership, resume: false)
         let secret = try await first.control.receiveAsync(); try #require(secret.0 == 2 && secret.1.count == 32)
         let scope = try #require(ready.snapshot?.account), requestKey = key(92)
-        let args: [String: MCPValue] = ["account": try processAccount(scope), "requestKey": .string(requestKey)]
+        let args = KeyedAccountRequest(account: scope, requestKey: try RequestKey(requestKey))
         let drop = DropCompletedReceiveReply(first)
-        try await withProcessWire(first, name: "Receive response loss", transport: drop) { client in
-            let pending = try await processCall(client, name: "create_receive_request", arguments: args)
+        try await withProcessService(first, transport: drop) { client in
+            let pending = try await serviceCall(client, .createReceiveRequest(args))
             let id = try #require(pending.operationID)
-            let lookup = try retainedLookup(scope, key: requestKey, effect: "createReceiveRequest")
-            try await wireEventually("Receive allocation must commit before dropping its completed replay") {
-                try await processCall(client, name: "get_operation", arguments: lookup).operation["state"]?.stringValue == "allocated"
+            let lookup = try retainedLookup(scope, key: requestKey, effect: .createReceiveRequest)
+            try await serviceEventually("Receive allocation must commit before dropping its completed replay") {
+                try await serviceCall(client, .getOperation(lookup)).state == "allocated"
             }
-            let original = try await processCall(client, name: "get_operation", arguments: lookup)
+            let original = try await serviceCall(client, .getOperation(lookup))
             let before = try await first.facts()
             #expect(before.receiveRequests == 1 && before.issuedIndices == [0])
             await drop.arm()
-            let lost = Task { try await processCall(client, name: "create_receive_request", arguments: args) }
-            try await wireEventually("Drop only the already-produced allocated reply") { await drop.dropped }
-            await client.disconnect()
+            let lost = Task { try await serviceCall(client, .createReceiveRequest(args)) }
+            try await serviceEventually("Drop only the already-produced allocated reply") { await drop.dropped }
+
             await #expect(throws: (any Error).self) { try await lost.value }
             let killed = try await first.join(signal: SIGKILL); #expect(killed & 0x7f == SIGKILL)
             let second = try OwnedFixtureChild.launch(executable: fixtureExecutable())
             let restarted = try await second.bootstrap(ownership, resume: true, credential: secret.1)
             let baseline = try await second.snapshot().0
             let beforeRead = try await second.facts()
-            try await withProcessWire(second, name: "Retained receive new process") { next in
-                let restored = try await processCall(next, name: "get_operation", arguments: lookup)
-                let replay = try await processCall(next, name: "create_receive_request", arguments: args)
-                #expect(restored.operationID == id && restored.operation["state"]?.stringValue == "allocated")
-                #expect(restored.operation["allocation"] == original.operation["allocation"] && replay.operation == restored.operation)
+            try await withProcessService(second) { next in
+                let restored = try await serviceCall(next, .getOperation(lookup))
+                let replay = try await serviceCall(next, .createReceiveRequest(args))
+                #expect(restored.operationID == id && restored.state == "allocated")
+                #expect(restored.receive?.allocation == original.receive?.allocation && replay.operation == restored.operation)
                 let after = try await second.snapshot().0, facts = try await second.facts()
                 #expect(facts.receiveRequests == 1 && facts.issuedIndices == [0] && facts.keyReads == beforeRead.keyReads && facts.chainQueries == beforeRead.chainQueries)
                 #expect(after.stateDigest == baseline.stateDigest && after.totalAdmissions == 0 && after.relayEntries == 0)
@@ -506,29 +341,29 @@ private func appendProcessProof(scenario: String, children: [(pid_t, UUID)], sna
             request.expectedRevision = 1; request.approvalRequired = true
             _ = try await first.owner(request, call: .setApprovalPolicy(.init(wallet: scope.wallet, expectedRevision: 1, approvalRequired: true)))
         }
-        try await withProcessWire(first, name: "Unsubmitted preview") { client in
+        try await withProcessService(first) { client in
             let id = try await prepareProcessPayment(first, client, scope: scope, key: requestKey)
             let lookup = try retainedLookup(scope, key: requestKey)
             if pendingApproval {
-                _ = try await processCall(client, name: "submit_payment", arguments: ["account": try processAccount(scope), "operationID": .string(id)])
-                try await wireEventually("Approval state must be trusted before terminating") {
-                    try await processCall(client, name: "get_operation", arguments: lookup).operation["state"]?.stringValue == "pendingApproval"
+                _ = try await serviceCall(client, .submitPayment(OperationSelector(account: scope, operationID: id)))
+                try await serviceEventually("Approval state must be trusted before terminating") {
+                    try await serviceCall(client, .getOperation(lookup)).state == "pendingApproval"
                 }
             }
             let before = try await first.snapshot().0
             #expect(before.state == (pendingApproval ? "pendingApproval" : "prepared") && before.totalAdmissions == 0 && before.relayEntries == 0)
             let killed = try await first.join(signal: SIGKILL); #expect(killed & 0x7f == SIGKILL)
-            await client.disconnect()
+
             let second = try OwnedFixtureChild.launch(executable: fixtureExecutable())
             let restarted = try await second.bootstrap(ownership, resume: true, credential: credential.1)
             let baseline = try await second.snapshot().0, beforeRead = try await second.facts()
             #expect(baseline.state == "invalidated" && !baseline.gateHeld && baseline.totalAdmissions == 0 && baseline.relayEntries == 0)
-            try await withProcessWire(second, name: "Invalidated retained preview") { next in
-                let retained = try await processCall(next, name: "get_operation", arguments: lookup)
-                #expect(retained.operationID == id && retained.operation["state"]?.stringValue == "closed" && retained.operation["terminalReason"]?.stringValue == "invalidated")
-                let replay = try await processCall(next, name: "prepare_payment", arguments: paymentArguments(scope, key: requestKey))
+            try await withProcessService(second) { next in
+                let retained = try await serviceCall(next, .getOperation(lookup))
+                #expect(retained.operationID == id && retained.state == "closed" && retained.payment?.terminalReason?.rawValue == "invalidated")
+                let replay = try await serviceCall(next, .preparePayment(paymentRequest(scope, key: requestKey)))
                 #expect(replay.operation == retained.operation)
-                _ = try await processCall(next, name: "submit_payment", arguments: ["account": try processAccount(scope), "operationID": .string(id)])
+                _ = try await serviceCall(next, .submitPayment(OperationSelector(account: scope, operationID: id)))
                 let after = try await second.snapshot().0, facts = try await second.facts()
                 #expect(after.stateDigest == baseline.stateDigest && after.totalAdmissions == 0 && after.relayEntries == 0 && !after.gateHeld)
                 #expect(facts.keyReads == beforeRead.keyReads && facts.chainQueries == beforeRead.chainQueries && facts.allApprovalsInactive)
@@ -549,7 +384,6 @@ private func appendProcessProof(scenario: String, children: [(pid_t, UUID)], sna
         #expect(credentialFrame.0 == 2 && credentialFrame.1.count == 32)
         let credential = credentialFrame.1 // Dedicated memory only: never serialized into receipts/config/arguments.
         let scope = try #require(ready.snapshot?.account)
-        let account = try processAccount(scope)
         if prefix == .cleanAdmission {
             _ = try await first.command("armPhase") { $0.phase = "beforeHandoff" }
         }
@@ -560,33 +394,32 @@ private func appendProcessProof(scenario: String, children: [(pid_t, UUID)], sna
             _ = try await first.command("relayOutcome") { $0.allow = true }
             _ = try await first.command("releaseRelay")
         }
-        try await withProcessWire(first, name: "Process restart proof") { client in
+        try await withProcessService(first) { client in
         let requestKey = key(91)
-        let prepared = try await processCall(client, name: "prepare_payment", arguments: ["account": account,
-            "requestKey": .string(requestKey), "destinationAddress": .string(FixtureRuntime.destination), "amountSatoshis": .string("10000")])
+        let prepared = try await serviceCall(client, .preparePayment(paymentRequest(scope, key: requestKey)))
         let id = try #require(prepared.operationID)
-        let lookup: [String: MCPValue] = ["account": account, "effect": .string("preparePayment"), "requestKey": .string(requestKey)]
-        try await wireEventually("Actual Base preparation must complete before submit") {
-            try await processCall(client, name: "get_operation", arguments: lookup).operation["state"]?.stringValue == "prepared"
+        let lookup = try retainedLookup(scope, key: requestKey)
+        try await serviceEventually("Actual Base preparation must complete before submit") {
+            try await serviceCall(client, .getOperation(lookup)).state == "prepared"
         }
-        _ = try await processCall(client, name: "submit_payment", arguments: ["account": account, "operationID": .string(id)])
+        _ = try await serviceCall(client, .submitPayment(OperationSelector(account: scope, operationID: id)))
         if prefix == .cleanAdmission { _ = try await first.event("phaseReached", phase: "beforeHandoff") }
         else if prefix == .acceptedResult { _ = try await first.event("phaseReached", phase: "acceptedResult") }
         else if prefix == .heldRelay { _ = try await first.event("relayEntered") }
         else {
-            try await wireEventually("Accepted receipt must finish promotion before the clean kill") {
-                try await processCall(client, name: "get_operation", arguments: lookup).operation["state"]?.stringValue == "accepted"
+            try await serviceEventually("Accepted receipt must finish promotion before the clean kill") {
+                try await serviceCall(client, .getOperation(lookup)).state == "accepted"
             }
         }
-        let original = try await processCall(client, name: "get_operation", arguments: lookup)
-        let originalAttempt = try #require(original.operation["latestAttempt"]?.objectValue)
-        let attemptID = try #require(originalAttempt["attemptID"]?.stringValue)
-        let transactionID = try #require(original.operation["transactionID"]?.stringValue)
-        #expect(!attemptID.isEmpty && !transactionID.isEmpty && originalAttempt["number"]?.stringValue == "1")
-        #expect(original.operation["liabilityUnresolved"]?.boolValue == true && original.operation["accountRestriction"]?.stringValue == "held")
+        let original = try await serviceCall(client, .getOperation(lookup))
+        let originalAttempt = try #require(original.payment?.latestAttempt)
+        let attemptID = try #require(Optional(originalAttempt.attemptID))
+        let transactionID = try #require(original.payment?.transactionID)
+        #expect(!attemptID.isEmpty && !transactionID.isEmpty && originalAttempt.number == 1)
+        #expect(original.payment?.liabilityUnresolved == true && original.payment?.accountRestriction.rawValue == "held")
         if prefix == .promotedAcceptance {
-            #expect(original.operation["state"]?.stringValue == "accepted")
-            #expect(original.operation["evidence"]?.objectValue?["support"]?.stringValue == "supported")
+            #expect(original.state == "accepted")
+            #expect(original.payment?.evidence.support.rawValue == "supported")
         }
         let (before, beforeBytes) = try await first.snapshot()
         #expect(before.paymentID == id && before.requestKey == requestKey && before.state == (prefix == .promotedAcceptance ? "accepted" : "submitting"))
@@ -594,7 +427,7 @@ private func appendProcessProof(scenario: String, children: [(pid_t, UUID)], sna
         #expect(!beforeBytes.isEmpty && before.byteDigest == FixtureRelayOracle.digest(beforeBytes))
         let exit = try await first.join(signal: SIGKILL)
         #expect(exit & 0x7f == SIGKILL)
-        await client.disconnect()
+
         // The killed child has been joined; inspect committed rows without a live writer.
         let killedPayment: PaymentRecord
         do {
@@ -625,7 +458,7 @@ private func appendProcessProof(scenario: String, children: [(pid_t, UUID)], sna
         let restarted = try await second.bootstrap(ownership, resume: true, credential: credential)
         #expect(restarted.epoch != ready.epoch)
         // Startup reconciliation schedules a retained retry; observe its refusal before the read baseline.
-        try await wireEventually("The fresh runtime retry must settle before observational lookup") {
+        try await serviceEventually("The fresh runtime retry must settle before observational lookup") {
             try await second.facts().blocker == "relayNotEligible"
         }
         let settled = try await second.facts()
@@ -637,13 +470,13 @@ private func appendProcessProof(scenario: String, children: [(pid_t, UUID)], sna
         #expect(after.ordinaryAdmissions == 1 && after.totalAdmissions == 1 && after.relayEntries == prefix.relays && after.gateHeld)
         let fullBytesEqualAfterRestart = afterBytes == beforeBytes
         #expect(fullBytesEqualAfterRestart && after.byteDigest == before.byteDigest)
-        try await withProcessWire(second, name: "New connection original grant") { next in
-        let result = try await processCall(next, name: "get_operation", arguments: lookup)
-        #expect(result.isError != true && result.operationID == id && result.operation["state"]?.stringValue == retainedState)
-        #expect(result.operation["ordinaryAdmissions"]?.stringValue == "1")
-        #expect(result.operation["identity"] == original.operation["identity"] && result.operation["request"] == original.operation["request"])
-        #expect(result.operation["transactionID"]?.stringValue == transactionID && result.operation["latestAttempt"]?.objectValue?["attemptID"]?.stringValue == attemptID)
-        #expect(result.operation["liabilityUnresolved"]?.boolValue == true && result.operation["accountRestriction"]?.stringValue == "held")
+        try await withProcessService(second) { next in
+        let result = try await serviceCall(next, .getOperation(lookup))
+        #expect(result.isError != true && result.operationID == id && result.state == retainedState)
+        #expect(result.payment?.ordinaryAdmissions == 1)
+        #expect(result.operation?.identity == original.operation?.identity && result.payment?.request == original.payment?.request)
+        #expect(result.payment?.transactionID == transactionID && result.payment?.latestAttempt?.attemptID == attemptID)
+        #expect(result.payment?.liabilityUnresolved == true && result.payment?.accountRestriction.rawValue == "held")
         let (lookupAfter, lookupBytes) = try await second.snapshot()
         let factsAfterLookup = try await second.facts()
         #expect(factsAfterLookup.blocker == "relayNotEligible")
@@ -656,7 +489,7 @@ private func appendProcessProof(scenario: String, children: [(pid_t, UUID)], sna
         #expect(try FixtureProcessOwnership.readOwned(oraclePath, maximum: 16_384) == durableOracle)
         let cleanExit = try await second.close()
         #expect(cleanExit == 0)
-        await next.disconnect()
+
         // The second child is also joined before reading authoritative evidence rows.
         let reconciledPayment: PaymentRecord
         do {
@@ -731,7 +564,7 @@ private func appendProcessProof(scenario: String, children: [(pid_t, UUID)], sna
         let closingChallenge = try FixtureControlSocket.message(await child.control.receiveAsync())
         #expect(closingChallenge.kind == "consent")
         #expect(try await child.close() == 0)
-        child.closePipes()
+
         try FileManager.default.removeItem(at: ownership.namespace)
     }
 
@@ -741,10 +574,10 @@ private func appendProcessProof(scenario: String, children: [(pid_t, UUID)], sna
         let ready = try await child.bootstrap(ownership, resume: false)
         let credential = try await child.control.receiveAsync(); try #require(credential.0 == 2 && credential.1.count == 32)
         let scope = try #require(ready.snapshot?.account), requestKey = key(97)
-        try await withProcessWire(child, name: "Graceful stop drains actual relay") { client in
+        try await withProcessService(child) { client in
             let id = try await prepareProcessPayment(child, client, scope: scope, key: requestKey)
             let lookup = try retainedLookup(scope, key: requestKey)
-            _ = try await processCall(client, name: "submit_payment", arguments: ["account": try processAccount(scope), "operationID": .string(id)])
+            _ = try await serviceCall(client, .submitPayment(OperationSelector(account: scope, operationID: id)))
             _ = try await child.event("relayEntered")
             let before = try await child.snapshot()
             let writer = try FixtureFileIdentity.capture(ownership.directory.appendingPathComponent("writer.lock").path, directory: false)
@@ -756,10 +589,10 @@ private func appendProcessProof(scenario: String, children: [(pid_t, UUID)], sna
             let admissionClosed = try await child.event("admissionClosed")
             #expect(admissionClosed.id == stop.id && admissionClosed.snapshot?.state == "submitting")
             #expect(try !writerLeaseAvailable(ownership, identity: writer))
-            let unavailable = try await processCall(client, name: "get_operation", arguments: lookup)
+            let unavailable = try await serviceCall(client, .getOperation(lookup))
             #expect(unavailable.isError == true && unavailable.errorCode == "unavailable")
-            await client.disconnect()
-            // Losing the wire connection cannot prove that the admitted transport had no effect.
+            _ = try await child.command("integrationDisconnect")
+            // Losing the native connection cannot prove that the admitted transport had no effect.
             #expect(try !writerLeaseAvailable(ownership, identity: writer))
             #expect(try FixtureProcessOwnership.readOwned(oraclePath, maximum: 16_384) == oracle)
             _ = try await child.command("releaseRelay")
@@ -778,230 +611,6 @@ private func appendProcessProof(scenario: String, children: [(pid_t, UUID)], sna
         try FileManager.default.removeItem(at: ownership.namespace)
     }
 
-    @Test(arguments: FixtureStdioClosure.allCases)
-    private func ordinaryCLIStdioClosureCompletesAndPreservesTerminatedReceiveRequests(_ trigger: FixtureStdioClosure) async throws {
-        let parent = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
-        let directory = parent.appendingPathComponent("opal-process-cli-" + UUID().uuidString)
-        let trace = directory.appendingPathComponent("trace.jsonl")
-        let child = try OwnedFixtureChild.launch(executable: fixtureExecutable(), mode: .ordinary(directory: directory, trace: trace))
-        let transport = HalfClosingProcessTransport(child)
-        try await withProcessWire(child, name: "Ordinary CLI stdio closure", transport: transport) { client in
-            let wallets = try await processCall(client, name: "list_wallets", arguments: [:])
-            let wallet = try #require(wallets.result["items"]?.arrayValue?.first?.objectValue?["scope"])
-            let accounts = try await processCall(client, name: "list_accounts", arguments: ["wallet": wallet, "page": .object([:])])
-            let account = try #require(accounts.result["page"]?.objectValue?["items"]?.arrayValue?.first?.objectValue?["scope"])
-            let scope = try JSONDecoder().decode(AccountScope.self, from: JSONEncoder().encode(account))
-            let requestKey = key(110), incompleteKey = key(111)
-            let created = try await processCall(client, name: "create_receive_request", arguments: ["account": account, "requestKey": .string(requestKey)])
-            let operationID = try #require(created.operationID)
-            let lookup = try retainedLookup(scope, key: requestKey, effect: "createReceiveRequest")
-            try await wireEventually("Ordinary CLI must retain the completed allocation before stdio closure") {
-                try await processCall(client, name: "get_operation", arguments: lookup).operation["state"]?.stringValue == "allocated"
-            }
-            let allocated = try await processCall(client, name: "get_operation", arguments: lookup)
-            let address = try #require(allocated.operation["allocation"]?.objectValue?["address"]?.stringValue)
-            let index = try #require(allocated.operation["allocation"]?.objectValue?["index"]?.intValue)
-            let allocationIndex = try #require(UInt32(exactly: index))
-            let directoryIdentity = try FixtureFileIdentity.capture(directory.path, directory: true)
-            let candidate: MCPValue = .object(["jsonrpc": .string("2.0"), "id": .string("unterminated-final-receive"),
-                "method": .string("tools/call"), "params": .object(["name": .string("create_receive_request"),
-                    "arguments": .object(["account": account, "requestKey": .string(incompleteKey)])])])
-            let frame = try JSONEncoder().encode(candidate)
-            // This is a valid effect request except for the missing stdio newline, not malformed JSON.
-            #expect(try JSONDecoder().decode(MCPValue.self, from: frame) == candidate)
-            switch trigger {
-            case .stdinEOF, .unterminatedStdinEOF:
-                try await transport.finishInput(unterminatedFrame: trigger == .unterminatedStdinEOF ? frame : nil)
-                #expect(fcntl(child.output, F_GETFD) >= 0)
-                // The wire client remains connected; only parent stdin EOF establishes this exit.
-            case .stdoutLoss:
-                await transport.retireClientSends()
-                await client.disconnect() // Joins borrowed tasks while both OS pipe descriptors remain open.
-                try #require(fcntl(child.input, F_GETFD) >= 0 && fcntl(child.output, F_GETFD) >= 0)
-                child.closeOutput()
-                try #require(fcntl(child.input, F_GETFD) >= 0)
-                try await transport.sendRawPing()
-            }
-            // No control request, input cleanup, signal or timeout supplies successful completion.
-            let exit = try await child.join()
-            #expect(exit == 0) // A broken stdout must not terminate this child with SIGPIPE.
-            if trigger == .stdoutLoss { #expect(fcntl(child.input, F_GETFD) >= 0) }
-            #expect(try FixtureFileIdentity.capture(directory.path, directory: true) == directoryIdentity)
-            let state: CanonicalState
-            do {
-                let journal = try SQLiteJournal(path: directory.appendingPathComponent("state/journal.sqlite").path, createIfMissing: false)
-                state = try #require(try journal.read())
-            }
-            let receives = state.requests.filter { $0.method == "create_receive_request" }
-            try #require(receives.count == 1)
-            let retained = try #require(receives.first)
-            let result = try JSONDecoder().decode(ReceiveAllocation.self, from: retained.result)
-            #expect(retained.id == operationID && retained.key == requestKey && retained.disposition == .closed)
-            #expect(result.operationID == operationID && result.accountID == scope.accountID && result.network == scope.wallet.network.rawValue)
-            #expect(result.address == address && result.index == allocationIndex)
-            #expect(!state.requests.contains { $0.key == incompleteKey })
-            let issuance = try #require(state.allocations.first { $0.accountID == scope.accountID && $0.branch == "receiving" })
-            #expect(issuance.issuedIndices == [UInt64(allocationIndex)] && issuance.issuedHighWater == UInt64(allocationIndex))
-            #expect(state.allocations.count == 1 && state.payments.isEmpty && state.gates.isEmpty)
-            let events = try String(contentsOf: trace, encoding: .utf8).split(separator: "\n").map {
-                try JSONDecoder().decode([String: MCPValue].self, from: Data($0.utf8))
-            }
-            if trigger == .stdoutLoss {
-                #expect(events.first?["event"]?.stringValue == "fixture-ready")
-                #expect(events.contains { $0["event"]?.stringValue == "fixture-stop" })
-            } else {
-                #expect(events.first?["event"]?.stringValue == "fixture-ready" && events.last?["event"]?.stringValue == "fixture-stop")
-            }
-            #expect(events.allSatisfy { $0["relayCount"]?.intValue == 0 })
-            #expect(events.filter { $0["method"]?.stringValue == "create_receive_request" }.count == 1)
-            #expect(events.filter { $0["event"]?.stringValue == "stdio-output-send-failed" }.count == (trigger == .stdoutLoss ? 1 : 0))
-        }
-        try FileManager.default.removeItem(at: directory)
-    }
-
-    @Test(arguments: [FixtureStdioClosure.stdinEOF, .stdoutLoss])
-    private func stdioClosureClosesAdmissionAndDrainsHeldRelayBeforeFreshReopen(_ trigger: FixtureStdioClosure) async throws {
-        let ownership = try ownedNamespace(), executable = try fixtureExecutable()
-        let first = try OwnedFixtureChild.launch(executable: executable)
-        let ready = try await first.bootstrap(ownership, resume: false)
-        let credential = try await first.control.receiveAsync(); try #require(credential.0 == 2 && credential.1.count == 32)
-        let scope = try #require(ready.snapshot?.account), firstEpoch = try #require(ready.epoch), requestKey = key(112)
-        let transport = HalfClosingProcessTransport(first)
-        try await withProcessWire(first, name: "Stdio closure retains held relay ownership", transport: transport) { client in
-            let id = try await prepareProcessPayment(first, client, scope: scope, key: requestKey)
-            let lookup = try retainedLookup(scope, key: requestKey)
-            _ = try await processCall(client, name: "submit_payment", arguments: ["account": try processAccount(scope), "operationID": .string(id)])
-            _ = try await first.event("relayEntered")
-            let original = try await processCall(client, name: "get_operation", arguments: lookup)
-            let originalAttempt = try #require(original.operation["latestAttempt"]?.objectValue)
-            let attemptID = try #require(originalAttempt["attemptID"]?.stringValue)
-            let transactionID = try #require(original.operation["transactionID"]?.stringValue)
-            let before = try await first.snapshot()
-            #expect(before.0.paymentID == id && before.0.requestKey == requestKey && before.0.state == "submitting")
-            #expect(before.0.totalAdmissions == 1 && before.0.ordinaryAdmissions == 1 && before.0.relayEntries == 1 && before.0.gateHeld)
-            try #require(!before.1.isEmpty && !attemptID.isEmpty && !transactionID.isEmpty)
-            #expect(before.0.byteDigest == FixtureRelayOracle.digest(before.1))
-            #expect(originalAttempt["number"]?.stringValue == "1" && original.operation["liabilityUnresolved"]?.boolValue == true)
-            #expect(original.operation["accountRestriction"]?.stringValue == "held")
-            let writer = try FixtureFileIdentity.capture(ownership.directory.appendingPathComponent("writer.lock").path, directory: false)
-            let oraclePath = ownership.namespace.appendingPathComponent("relay-oracle.jsonl")
-            let oracle = try FixtureProcessOwnership.readOwned(oraclePath, maximum: 16_384)
-            let entries = oracle.split(separator: 10)
-            try #require(entries.count == 1)
-            let entry = try JSONDecoder().decode([String: MCPValue].self, from: Data(try #require(entries.first)))
-            #expect(entry["version"]?.intValue == 1 && entry["ordinal"]?.intValue == 1 && entry["attempt"]?.intValue == 1)
-            #expect(entry["operationID"]?.stringValue == id && entry["digest"]?.stringValue == before.0.byteDigest && entry["epoch"]?.stringValue == firstEpoch.uuidString)
-            let originalLookup = OperationLookup.request(account: scope, effect: .preparePayment, key: try RequestKey(requestKey))
-            if trigger == .stdoutLoss {
-                await transport.retireClientSends()
-                await client.disconnect() // Retire and join protocol activity before closing its borrowed read descriptor.
-                try #require(fcntl(first.input, F_GETFD) >= 0 && fcntl(first.output, F_GETFD) >= 0)
-                var stillAdmitted = FixtureControlMessage(kind: "integrationLookup")
-                stillAdmitted.connection = "original"; stillAdmitted.lookup = originalLookup
-                try first.control.send(stillAdmitted)
-                let admitted = try await first.response(id: stillAdmitted.id)
-                try #require(admitted.kind == "integrationLookup")
-                let active = try #require(admitted.payment)
-                #expect(active.identity.selector.operationID == id && active.state == .submitting)
-                #expect(active.identity.requestKey.value == requestKey && admitted.snapshot?.stateDigest == before.0.stateDigest)
-                first.closeOutput()
-                let control = try first.control
-                try #require(fcntl(first.input, F_GETFD) >= 0 && fcntl(control.descriptor, F_GETFD) >= 0)
-                try await transport.sendRawPing()
-                // Send-failure and receive-ended observers can race; both must be present before release.
-                let failed = try await first.event("outputSendFailed", phase: "stdio-send-failed")
-                #expect(failed.epoch == firstEpoch)
-            } else {
-                try #require(trigger == .stdinEOF)
-                try await transport.finishInput()
-                #expect(fcntl(first.output, F_GETFD) >= 0)
-            }
-            let closed = try await first.event("admissionClosed", phase: "stdio-ended")
-            #expect(closed.epoch == firstEpoch)
-            // The same authenticated handle was valid immediately before OS closure. Control stays open.
-            var probe = FixtureControlMessage(kind: "integrationLookup")
-            probe.connection = "original"; probe.lookup = originalLookup
-            try first.control.send(probe)
-            let unavailable = try await first.response(id: probe.id)
-            #expect(unavailable.kind == "problem" && unavailable.problem == "unavailable")
-            let held = try await first.snapshot()
-            #expect(held.0.state == "submitting" && held.0.stateDigest == before.0.stateDigest && held.1 == before.1)
-            #expect(try !writerLeaseAvailable(ownership, identity: writer))
-            #expect(try FixtureProcessOwnership.readOwned(oraclePath, maximum: 16_384) == oracle)
-            // Only this explicit action releases the cancellation-insensitive synthetic transport.
-            _ = try await first.command("releaseRelay")
-            let drained = try await first.event("assemblyDrained", phase: "stdio-ended")
-            #expect(drained.epoch == firstEpoch)
-            #expect(try writerLeaseAvailable(ownership, identity: writer))
-            let afterDrain = try await first.snapshot(), drainedFacts = try await first.facts()
-            #expect(afterDrain.0.state == "uncertain" && afterDrain.0.paymentID == id && afterDrain.0.requestKey == requestKey)
-            #expect(afterDrain.1 == before.1 && afterDrain.0.byteDigest == before.0.byteDigest && afterDrain.0.gateHeld)
-            #expect(afterDrain.0.totalAdmissions == 1 && afterDrain.0.ordinaryAdmissions == 1 && afterDrain.0.relayEntries == 1)
-            #expect(try FixtureProcessOwnership.readOwned(oraclePath, maximum: 16_384) == oracle)
-            // Cleanup starts only after actual stdio-loss admission closure, relay completion and writer release.
-            let firstExit = try await first.close(); #expect(firstExit == 0)
-            await client.disconnect()
-            let retained: CanonicalState
-            do {
-                let journal = try SQLiteJournal(path: ownership.directory.appendingPathComponent("journal.sqlite").path, createIfMissing: false)
-                retained = try #require(try journal.read())
-            }
-            let payment = try #require(retained.payments.first { $0.id == id })
-            #expect(payment.disposition == .uncertain && payment.liabilityUnresolved && payment.canonicalBytes == before.1)
-            #expect(payment.attempts.count == 1 && payment.attempts.first?.id == attemptID && payment.transactionID == transactionID)
-            #expect(retained.requests.filter { $0.paymentID == id && $0.method == "prepare_payment" }.count == 1)
-            let second = try OwnedFixtureChild.launch(executable: executable)
-            let restarted = try await second.bootstrap(ownership, resume: true, credential: credential.1)
-            let secondEpoch = try #require(restarted.epoch)
-            #expect(secondEpoch != firstEpoch && restarted.problem == nil)
-            try await wireEventually("Fresh stdio-closure reopen continuation must settle before observational baselines") {
-                try await second.facts().blocker == "relayNotEligible"
-            }
-            let baseline = try await second.snapshot(), facts = try await second.facts()
-            #expect(facts.blocker == "relayNotEligible" && facts.generation == drainedFacts.generation)
-            try await withProcessWire(second, name: "Fresh authenticated assembly after stdio closure") { next in
-                let result = try await processCall(next, name: "get_operation", arguments: lookup)
-                #expect(result.isError != true && result.operationID == id && result.operation["state"]?.stringValue == "uncertain")
-                #expect(result.operation["identity"] == original.operation["identity"] && result.operation["request"] == original.operation["request"])
-                #expect(result.operation["transactionID"]?.stringValue == transactionID && result.operation["latestAttempt"]?.objectValue?["attemptID"]?.stringValue == attemptID)
-                #expect(result.operation["liabilityUnresolved"]?.boolValue == true && result.operation["accountRestriction"]?.stringValue == "held")
-                let after = try await second.snapshot(), afterFacts = try await second.facts()
-                #expect(after.1 == before.1 && baseline.1 == before.1 && after.0.byteDigest == before.0.byteDigest)
-                #expect(after.0.stateDigest == baseline.0.stateDigest && after.0.totalAdmissions == 1 && after.0.ordinaryAdmissions == 1 && after.0.relayEntries == 1 && after.0.gateHeld)
-                #expect(afterFacts.keyReads == facts.keyReads && afterFacts.chainQueries == facts.chainQueries && afterFacts.blocker == "relayNotEligible")
-                #expect(try FixtureProcessOwnership.readOwned(oraclePath, maximum: 16_384) == oracle)
-                let secondExit = try await second.close(); #expect(secondExit == 0)
-                await next.disconnect()
-                let reopened: CanonicalState
-                do {
-                    let journal = try SQLiteJournal(path: ownership.directory.appendingPathComponent("journal.sqlite").path, createIfMissing: false)
-                    reopened = try #require(try journal.read())
-                }
-                let row = try #require(reopened.payments.first { $0.id == id })
-                // Reconciliation may add evidence/blockers; the retained immutable payment contract cannot change.
-                #expect(row.id == payment.id && row.accountID == payment.accountID && row.network == payment.network)
-                #expect(row.originGrantID == payment.originGrantID && row.originCredentialGeneration == payment.originCredentialGeneration)
-                #expect(row.walletGeneration == payment.walletGeneration && row.policyRevision == payment.policyRevision)
-                #expect(row.request == payment.request && row.preview == payment.preview)
-                #expect(row.canonicalBytes == payment.canonicalBytes && row.transactionDigest == payment.transactionDigest && row.transactionID == payment.transactionID)
-                #expect(row.selectedInputs == payment.selectedInputs && row.change == payment.change && row.attempts == payment.attempts)
-                #expect(row.ordinaryAdmissions == payment.ordinaryAdmissions && row.disposition == .uncertain && row.liabilityUnresolved)
-                #expect(reopened.requests == retained.requests && reopened.gates == retained.gates && reopened.allocations == retained.allocations)
-                #expect(reopened.installationID == retained.installationID && reopened.authorization == retained.authorization && reopened.custody == retained.custody)
-                #expect(reopened.payments.count == retained.payments.count && payment.evidence.allSatisfy { row.evidence.contains($0) })
-                #expect(payment.closures.allSatisfy { row.closures.contains($0) })
-                #expect(try FixtureProcessOwnership.readOwned(oraclePath, maximum: 16_384) == oracle)
-                #expect(try writerLeaseAvailable(ownership, identity: writer))
-                try appendProcessProof(scenario: trigger == .stdoutLoss ? "stdout-loss-held-relay-drain-reopen" : "stdin-eof-held-relay-drain-reopen",
-                    children: [(first.pid, firstEpoch), (second.pid, secondEpoch)],
-                    snapshot: after.0, generation: drainedFacts.generation, bytesEqual: after.1 == before.1,
-                    lookupDelta: after.0.totalAdmissions - baseline.0.totalAdmissions + after.0.relayEntries - baseline.0.relayEntries,
-                    exits: [firstExit, secondExit], facts: afterFacts)
-            }
-        }
-        try FileManager.default.removeItem(at: ownership.namespace)
-    }
-
     @Test(arguments: [false, true])
     func consumedOwnerReceiptSurvivesLostReplyAndRecoveryGeneration(_ recover: Bool) async throws {
         let ownership = try ownedNamespace()
@@ -1010,7 +619,7 @@ private func appendProcessProof(scenario: String, children: [(pid_t, UUID)], sna
         let secret = try await first.control.receiveAsync(); try #require(secret.0 == 2 && secret.1.count == 32)
         let scope = try #require(ready.snapshot?.account), paymentKey = key(94), ownerKey = try RequestKey(key(95))
         var killed: Int32 = 0, originalBytes = Data(), originalContext: ExactRelayReviewContext?
-        try await withProcessWire(first, name: "Ordinary then independent owner relay") { client in
+        try await withProcessService(first) { client in
             let id = try await prepareProcessPayment(first, client, scope: scope, key: paymentKey)
             try await settleUnknown(first, client, scope: scope, key: paymentKey, id: id)
             let before = try await first.snapshot(); #expect(before.0.ordinaryAdmissions == 1 && before.0.totalAdmissions == 1 && before.0.relayEntries == 1)
@@ -1029,7 +638,7 @@ private func appendProcessProof(scenario: String, children: [(pid_t, UUID)], sna
             let exact = consumed.1 == originalBytes
             #expect(exact && consumed.0.totalAdmissions == 2 && consumed.0.ordinaryAdmissions == 1 && consumed.0.relayEntries == 2 && consumed.0.gateHeld)
             killed = try await first.join(signal: SIGKILL); #expect(killed & 0x7f == SIGKILL)
-            await client.disconnect()
+
         }
         let context = try #require(originalContext)
         let second = try OwnedFixtureChild.launch(executable: fixtureExecutable())
@@ -1052,7 +661,7 @@ private func appendProcessProof(scenario: String, children: [(pid_t, UUID)], sna
             #expect(exact && facts.mode == "restricted" && facts.generation == 2 && facts.allGrantsRevoked && facts.allApprovalsInactive)
             #expect(facts.keyReads == beforeRecovery.keyReads && facts.receiveRequests == 0 && held.0.totalAdmissions == 2 && held.0.relayEntries == 2 && held.0.ordinaryAdmissions == 1 && held.0.gateHeld)
             let terminated = try await second.join(signal: SIGKILL); #expect(terminated & 0x7f == SIGKILL)
-            second.closePipes(); exits.append(terminated)
+            exits.append(terminated)
             let third = try OwnedFixtureChild.launch(executable: fixtureExecutable())
             let afterRecovery = try await third.bootstrap(ownership, resume: true, credential: secret.1, recoveryOnly: true)
             #expect(afterRecovery.problem == "integrationUnavailable")
@@ -1080,7 +689,7 @@ private func appendProcessProof(scenario: String, children: [(pid_t, UUID)], sna
         #expect(exact && after.0.stateDigest == baseline.0.stateDigest && after.0.totalAdmissions == 2 && after.0.ordinaryAdmissions == 1 && after.0.relayEntries == 2 && after.0.gateHeld)
         #expect(factsAfter.ownerReceipts == 1 && factsAfter.keyReads == factsBefore.keyReads && factsAfter.generation == (recover ? 2 : 1))
         if recover { #expect(factsAfter.keyReads == 0 && factsAfter.chainQueries == 0) }
-        let closed = try await active.close(); #expect(closed == 0); active.closePipes(); exits.append(closed)
+        let closed = try await active.close(); #expect(closed == 0); exits.append(closed)
         try appendProcessProof(scenario: recover ? "consumed-owner-receipt-restricted-generation" : "consumed-owner-receipt-restart", children: children,
             snapshot: after.0, generation: factsAfter.generation, bytesEqual: exact,
             lookupDelta: after.0.totalAdmissions - baseline.0.totalAdmissions + after.0.relayEntries - baseline.0.relayEntries,
@@ -1096,7 +705,7 @@ private func appendProcessProof(scenario: String, children: [(pid_t, UUID)], sna
         let originalCredential = try await first.control.receiveAsync(); try #require(originalCredential.0 == 2 && originalCredential.1.count == 32)
         let scope = try #require(ready.snapshot?.account), requestKey = key(96)
         var currentCredential = originalCredential.1, originalBytes = Data(), wall: Int64 = 1_000, id = "", firstExit: Int32 = 0
-        try await withProcessWire(first, name: "Known original authority") { client in
+        try await withProcessService(first) { client in
             id = try await prepareProcessPayment(first, client, scope: scope, key: requestKey)
             try await settleUnknown(first, client, scope: scope, key: requestKey, id: id)
             originalBytes = try await first.snapshot().1
@@ -1107,35 +716,48 @@ private func appendProcessProof(scenario: String, children: [(pid_t, UUID)], sna
                 #expect(result.grant?.credentialGeneration == 2)
                 let credential = try await first.control.receiveAsync(); try #require(credential.0 == 2 && credential.1.count == 32)
                 currentCredential = credential.1
-                let old = try await processCall(client, name: "get_operation", arguments: retainedLookup(scope, key: requestKey))
+                let old = try await serviceCall(client, .getOperation(retainedLookup(scope, key: requestKey)))
                 #expect(old.isError == true && old.errorCode == "unavailable")
             }
             let advanced = try await first.command("advanceClock") { $0.seconds = 1_000 }
             wall = try #require(advanced.facts?.clockWall)
             #expect(wall > 1_030)
             firstExit = try await first.join(signal: SIGKILL); #expect(firstExit & 0x7f == SIGKILL)
-            await client.disconnect()
+
         }
         let second = try OwnedFixtureChild.launch(executable: fixtureExecutable())
         let restarted = try await second.bootstrap(ownership, resume: true, credential: currentCredential, wallTime: wall)
         try #require(restarted.problem == nil)
         let clock = try await second.facts()
         #expect(clock.clockWall == wall && clock.clockMonotonic == 100 && clock.credentialGeneration == (rotated ? 2 : 1))
-        try await withProcessWire(second, name: "New current connection original operation") { next in
+        // Endpoint readiness schedules startup reconciliation; it does not join that writer.
+        // Its fresh retry refusal commits after observation, before a read-only baseline is valid.
+        let startupBlocker = rotated ? "staleContext" : "relayNotEligible"
+        try await serviceEventually("Startup reconciliation and its retained retry must settle before lookup") {
+            try await second.facts().blocker == startupBlocker
+        }
+        try await withProcessService(second) { next in
             let (beforeSnapshot, beforeBytes): (FixtureProcessSnapshot, Data) = try await second.snapshot()
+            let beforeLookupFacts = try await second.facts()
             let lookup = try retainedLookup(scope, key: requestKey)
-            let current = try await processCall(next, name: "get_operation", arguments: lookup)
-            #expect(current.isError != true && current.operationID == id && current.operation["ordinaryAdmissions"]?.stringValue == "1")
-            let afterLookup = try await second.snapshot().0
-            #expect(afterLookup.stateDigest == beforeSnapshot.stateDigest && afterLookup.totalAdmissions == 1 && afterLookup.relayEntries == 1)
+            let current = try await serviceCall(next, .getOperation(lookup))
+            #expect(current.isError != true && current.operationID == id && current.payment?.ordinaryAdmissions == 1)
+            let (afterLookup, lookupBytes) = try await second.snapshot()
+            let afterLookupFacts = try await second.facts()
+            #expect(afterLookup.stateDigest == beforeSnapshot.stateDigest)
+            #expect(afterLookup.totalAdmissions == 1)
+            #expect(afterLookup.relayEntries == 1)
+            #expect(lookupBytes == beforeBytes)
+            #expect(afterLookupFacts.keyReads == beforeLookupFacts.keyReads)
+            #expect(afterLookupFacts.chainQueries == beforeLookupFacts.chainQueries)
             _ = try await second.command("advanceClock") { $0.seconds = rotated ? 1_000 : 29 }
             if rotated {
-                _ = try await processCall(next, name: "submit_payment", arguments: ["account": try processAccount(scope), "operationID": .string(id)])
+                _ = try await serviceCall(next, .submitPayment(OperationSelector(account: scope, operationID: id)))
                 _ = try await second.command("continuePending")
-                try await wireEventually("Rotated origin must deny despite two unused ordinary slots") { try await second.facts().blocker == "staleContext" }
+                try await serviceEventually("Rotated origin must deny despite two unused ordinary slots") { try await second.facts().blocker == "staleContext" }
             } else {
                 _ = try await second.command("continuePending")
-                try await wireEventually("New runtime must wait its own full delay") { try await second.facts().blocker == "relayNotEligible" }
+                try await serviceEventually("New runtime must wait its own full delay") { try await second.facts().blocker == "relayNotEligible" }
                 let early = try await second.snapshot().0
                 #expect(early.totalAdmissions == 1)
                 #expect(early.relayEntries == 1)
@@ -1144,13 +766,13 @@ private func appendProcessProof(scenario: String, children: [(pid_t, UUID)], sna
                 _ = try await second.command("releaseRelay")
                 _ = try await second.command("continuePending")
                 _ = try await second.event("relayEntered")
-                try await wireEventually("Exactly one identical-byte retry may finish after the new delay") {
+                try await serviceEventually("Exactly one identical-byte retry may finish after the new delay") {
                     let snapshot = try await second.observe()
                     return snapshot.state == "uncertain" && snapshot.ordinaryAdmissions == 2
                 }
                 _ = try await second.command("advanceClock") { $0.seconds = 119 }
                 _ = try await second.command("continuePending")
-                try await wireEventually("The third admission must retain its full 120-second delay") {
+                try await serviceEventually("The third admission must retain its full 120-second delay") {
                     try await second.facts().blocker == "relayNotEligible"
                 }
                 let beforeThird = try await second.observe()
@@ -1158,12 +780,12 @@ private func appendProcessProof(scenario: String, children: [(pid_t, UUID)], sna
                 _ = try await second.command("advanceClock") { $0.seconds = 1 }
                 _ = try await second.command("continuePending")
                 _ = try await second.event("relayEntered")
-                try await wireEventually("The third actual handoff must exhaust ordinary authority") {
+                try await serviceEventually("The third actual handoff must exhaust ordinary authority") {
                     let snapshot = try await second.observe(), facts = try await second.facts()
                     return snapshot.state == "uncertain" && snapshot.ordinaryAdmissions == 3 && facts.blocker == "automaticRelayBudgetExhausted"
                 }
                 _ = try await second.command("advanceClock") { $0.seconds = 1_000 }
-                _ = try await processCall(next, name: "submit_payment", arguments: ["account": try processAccount(scope), "operationID": .string(id)])
+                _ = try await serviceCall(next, .submitPayment(OperationSelector(account: scope, operationID: id)))
                 _ = try await second.command("continuePending")
             }
             let (afterSnapshot, afterBytes): (FixtureProcessSnapshot, Data) = try await second.snapshot()
@@ -1187,9 +809,9 @@ private func appendProcessProof(scenario: String, children: [(pid_t, UUID)], sna
                     lookupDelta: lookupDelta, exits: [firstExit, closed], facts: facts)
             } else {
                 #expect(facts.blocker == "automaticRelayBudgetExhausted")
-                let exhausted = try await processCall(next, name: "get_operation", arguments: lookup)
-                let exhaustedAttempt = try #require(exhausted.operation["latestAttempt"]?.objectValue?["attemptID"]?.stringValue)
-                #expect(!exhaustedAttempt.isEmpty && exhausted.operation["latestAttempt"]?.objectValue?["number"]?.stringValue == "3")
+                let exhausted = try await serviceCall(next, .getOperation(lookup))
+                let exhaustedAttempt = try #require(exhausted.payment?.latestAttempt?.attemptID)
+                #expect(!exhaustedAttempt.isEmpty && exhausted.payment?.latestAttempt?.number == 3)
                 let oraclePath = ownership.namespace.appendingPathComponent("relay-oracle.jsonl")
                 let oracle = try FixtureProcessOwnership.readOwned(oraclePath, maximum: 16_384)
                 let entries = try oracle.split(separator: 10).map { line in
@@ -1201,22 +823,22 @@ private func appendProcessProof(scenario: String, children: [(pid_t, UUID)], sna
                     #expect(entry["operationID"] as? String == id && entry["digest"] as? String == afterSnapshot.byteDigest)
                 }
                 let secondExit = try await second.join(signal: SIGKILL); #expect(secondExit & 0x7f == SIGKILL)
-                await next.disconnect()
+
                 let third = try OwnedFixtureChild.launch(executable: fixtureExecutable())
                 let reopened = try await third.bootstrap(ownership, resume: true, credential: currentCredential, wallTime: facts.clockWall)
                 try #require(reopened.problem == nil)
-                try await withProcessWire(third, name: "Exhausted ordinary authority after another death") { last in
+                try await withProcessService(third) { last in
                     let baseline = try await third.snapshot()
                     _ = try await third.command("advanceClock") { $0.seconds = 1_000 }
-                    _ = try await processCall(last, name: "submit_payment", arguments: ["account": try processAccount(scope), "operationID": .string(id)])
+                    _ = try await serviceCall(last, .submitPayment(OperationSelector(account: scope, operationID: id)))
                     _ = try await third.command("continuePending")
-                    let retained = try await processCall(last, name: "get_operation", arguments: lookup)
+                    let retained = try await serviceCall(last, .getOperation(lookup))
                     let final = try await third.snapshot(), finalFacts = try await third.facts()
-                    #expect(retained.operation["identity"] == exhausted.operation["identity"] && retained.operation["request"] == exhausted.operation["request"])
-                    #expect(retained.operation["transactionID"] == exhausted.operation["transactionID"])
-                    #expect(retained.operation["latestAttempt"]?.objectValue?["attemptID"]?.stringValue == exhaustedAttempt)
-                    #expect(retained.operation["ordinaryAdmissions"]?.stringValue == "3" && retained.operation["liabilityUnresolved"]?.boolValue == true)
-                    #expect(retained.operation["blocker"]?.stringValue == "automaticRelayBudgetExhausted" && retained.operation["accountRestriction"]?.stringValue == "held")
+                    #expect(retained.operation?.identity == exhausted.operation?.identity && retained.payment?.request == exhausted.payment?.request)
+                    #expect(retained.payment?.transactionID == exhausted.payment?.transactionID)
+                    #expect(retained.payment?.latestAttempt?.attemptID == exhaustedAttempt)
+                    #expect(retained.payment?.ordinaryAdmissions == 3 && retained.payment?.liabilityUnresolved == true)
+                    #expect(retained.payment?.blocker?.rawValue == "automaticRelayBudgetExhausted" && retained.payment?.accountRestriction.rawValue == "held")
                     #expect(final.0.totalAdmissions == 3 && final.0.ordinaryAdmissions == 3 && final.0.relayEntries == 3 && final.0.gateHeld)
                     let allBytesRetained = exact && baseline.1 == originalBytes && final.1 == originalBytes
                     #expect(allBytesRetained && finalFacts.ownerReceipts == 0 && finalFacts.blocker == "automaticRelayBudgetExhausted")
@@ -1282,7 +904,7 @@ private func ownedFixtureRejectsForeignCapabilityAndStateWithoutOpeningStorage(_
         // Genuine scope/manifest encodings and unchanged inodes still pass ownership metadata.
         try FixtureProcessOwnership.attach(bootstrap).prepare(resume: true)
         let rootFiles = try FileManager.default.contentsOfDirectory(atPath: ownership.namespace.path).sorted()
-        let policy = AuthorityPolicy(bridge: SignedPeerIdentity(teamIdentifier: "synthetic", signingIdentifier: "integration"),
+        let policy = AuthorityPolicy(appleIntegration: SignedPeerIdentity(teamIdentifier: "synthetic", signingIdentifier: "integration"),
             owner: SignedPeerIdentity(teamIdentifier: "synthetic", signingIdentifier: "owner"),
             accountIDs: [manifest.accountID], capabilities: ["read"], ownerAuthenticationAge: 30)
         let clock = FixtureClock()
@@ -1374,17 +996,17 @@ private func fixtureExecutableBindingRejectsPartialOrMismatchingOverrides(_ fail
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("opal-executable-binding-" + UUID().uuidString)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: directory) }
-    let path = directory.appendingPathComponent(failure == .wrongName ? "OtherExecutable" : "AgentProtocolFixture")
+    let path = directory.appendingPathComponent(failure == .wrongName ? "OtherExecutable" : "AgentServiceFixture")
     let bytes = Data("not launched".utf8)
     try bytes.write(to: path)
     try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path.path)
-    var environment = ["OPAL_AGENT_PROTOCOL_FIXTURE_EXECUTABLE": path.path,
-                       "OPAL_AGENT_PROTOCOL_FIXTURE_SHA256": FixtureRelayOracle.digest(bytes)]
+    var environment = ["OPAL_AGENT_SERVICE_FIXTURE_EXECUTABLE": path.path,
+                       "OPAL_AGENT_SERVICE_FIXTURE_SHA256": FixtureRelayOracle.digest(bytes)]
     switch failure {
-    case .partialPath: environment.removeValue(forKey: "OPAL_AGENT_PROTOCOL_FIXTURE_SHA256")
-    case .partialHash: environment.removeValue(forKey: "OPAL_AGENT_PROTOCOL_FIXTURE_EXECUTABLE")
+    case .partialPath: environment.removeValue(forKey: "OPAL_AGENT_SERVICE_FIXTURE_SHA256")
+    case .partialHash: environment.removeValue(forKey: "OPAL_AGENT_SERVICE_FIXTURE_EXECUTABLE")
     case .wrongName: break
-    case .wrongHash: environment["OPAL_AGENT_PROTOCOL_FIXTURE_SHA256"] = String(repeating: "0", count: 64)
+    case .wrongHash: environment["OPAL_AGENT_SERVICE_FIXTURE_SHA256"] = String(repeating: "0", count: 64)
     }
     #expect(throws: FixtureFailure.invalidArguments) { try fixtureExecutable(environment: environment) }
 }

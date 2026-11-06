@@ -216,7 +216,7 @@ private func bchComposedFixture(funded: Bool = true) async throws -> BCHComposed
     if funded { try chain.publish(funding, height: 1) }
     let bridge = SignedPeerIdentity(teamIdentifier: "fixture", signingIdentifier: "bridge")
     let owner = SignedPeerIdentity(teamIdentifier: "fixture", signingIdentifier: "owner")
-    let policy = AuthorityPolicy(bridge: bridge, owner: owner, accountIDs: [custody.accountID],
+    let policy = AuthorityPolicy(appleIntegration: bridge, owner: owner, accountIDs: [custody.accountID],
         capabilities: ["read", "prepare", "submit", "cancel", "receive", "sync"], ownerAuthenticationAge: 10_000)
     let credential = Data(repeating: 0x36, count: 32)
     let ledger = AuthorizationLedger(walletID: "wallet", network: "mainnet", generation: 1,
@@ -232,7 +232,7 @@ private func bchComposedFixture(funded: Bool = true) async throws -> BCHComposed
         chain: chain.operations(), clock: clock, context: { chain.context() }, canonicalProof: { hash, height, context in chain.proof(hash: hash, height: height, context: context) })
     let engine = try store.paymentEngine(boundary: adapter, clock: clock)
     let peer = PeerEvidence(identity: bridge, signatureValidated: true)
-    let authority = AuthorizationAuthority(ledger: ledger, expectedBridgeIdentity: bridge, trustedOwnerIdentity: owner, maximumOwnerAuthenticationAge: 10_000)
+    let authority = AuthorizationAuthority(ledger: ledger, expectedAppleIntegrationIdentity: bridge, trustedOwnerIdentity: owner, maximumOwnerAuthenticationAge: 10_000)
     let session = try authority.authenticate(connectionID: "connection", peer: peer, credential: credential, now: 1_000)
     return BCHComposedFixture(directory: directory, store: store, journal: journal, anchor: anchor, adapter: adapter,
         account: account, custody: custody, vault: vault, keys: keys, chain: chain, clock: clock, engine: engine,
@@ -246,7 +246,7 @@ private func bchComposedFixture(funded: Bool = true) async throws -> BCHComposed
         let operations = KeychainTestOperations(), seeds = BCHAssemblySeeds(), endpoints = BCHAssemblyEndpoints()
         let clock = BCHIntegrationClock(), chain = BCHPublicChain(clock: clock)
         let factory = BCHAssemblyEffects(chain: chain, clock: clock)
-        let policy = AuthorityPolicy(bridge: .init(teamIdentifier: "synthetic", signingIdentifier: "bridge"),
+        let policy = AuthorityPolicy(appleIntegration: .init(teamIdentifier: "synthetic", signingIdentifier: "bridge"),
             owner: .init(teamIdentifier: "synthetic", signingIdentifier: "owner"), accountIDs: [],
             capabilities: Set(IntegrationScope.allCases.map(\.rawValue)), ownerAuthenticationAge: 30)
         let expectedAccount = try await freshBCHAccount()
@@ -277,9 +277,9 @@ private func bchComposedFixture(funded: Bool = true) async throws -> BCHComposed
             .init(call: .enrollIntegration(enrollment)), connection: owner, consent: consent).result else {
             throw BCHAssemblyFailure.unexpectedResult
         }
-        let integration = try endpoints.handlers(.integration)
+        let integration = try endpoints.handlers(.appleAutomation)
         let bridge = try await integration.connect(connectionID: "base-bridge",
-            peer: .init(identity: policy.bridge, signatureValidated: true))
+            peer: .init(identity: policy.appleIntegration, signatureValidated: true))
         let credential = issued.credential.withBytes { $0 }
         try await integration.authenticate(credential, connection: bridge)
         guard case .synchronizeAccount(let sync) = try await integration.capability(.init(call: .synchronizeAccount(
@@ -342,9 +342,9 @@ private func bchComposedFixture(funded: Bool = true) async throws -> BCHComposed
             endpoints: { endpoints.make($0, handlers: $1) }, clock: clock)
         try await reopened.start()
         #expect(factory.bindings == Array(repeating: .init(installationID: original.installationID, custody: custody), count: 2))
-        let reconnected = try endpoints.handlers(.integration)
+        let reconnected = try endpoints.handlers(.appleAutomation)
         let newBridge = try await reconnected.connect(connectionID: "base-bridge-reopened",
-            peer: .init(identity: policy.bridge, signatureValidated: true))
+            peer: .init(identity: policy.appleIntegration, signatureValidated: true))
         try await reconnected.authenticate(credential, connection: newBridge)
         guard case .createReceiveRequest(let replay) = try await reconnected.capability(
             .init(call: .createReceiveRequest(receiveRequest)), connection: newBridge).result else {

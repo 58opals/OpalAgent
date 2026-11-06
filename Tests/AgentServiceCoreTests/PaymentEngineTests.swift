@@ -174,7 +174,7 @@ private func paymentFixture(approvalRequired: Bool = false,
     let peer = PeerEvidence(identity: bridgeIdentity, signatureValidated: true)
     let owner = OwnerAuthenticationEvidence(peer: PeerEvidence(identity: ownerIdentity, signatureValidated: true),
                                             authenticationSucceeded: true, authenticatedAt: 1_000)
-    let policy = AuthorityPolicy(bridge: bridgeIdentity, owner: ownerIdentity, accountIDs: ["account"],
+    let policy = AuthorityPolicy(appleIntegration: bridgeIdentity, owner: ownerIdentity, accountIDs: ["account"],
         capabilities: ["read", "prepare", "submit", "cancel"], ownerAuthenticationAge: 10_000)
     let payload = try PayloadProtector(profile: .encrypted, walletID: "wallet",
         wrappingKey: .available(SymmetricKey(data: Data(repeating: 0x44, count: 32)))).protect(Data("disposable fixture".utf8))
@@ -187,7 +187,7 @@ private func paymentFixture(approvalRequired: Bool = false,
     let continuity = ContinuityCoordinator(database: journal, anchor: anchor)
     let clock = PaymentTestClock(); let boundary = PaymentBoundaryFixture(clock)
     let engine = PaymentEngine(continuity: continuity, authorityPolicy: policy, boundary: boundary, clock: clock)
-    let authority = AuthorizationAuthority(ledger: ledger, expectedBridgeIdentity: bridgeIdentity,
+    let authority = AuthorizationAuthority(ledger: ledger, expectedAppleIntegrationIdentity: bridgeIdentity,
         trustedOwnerIdentity: ownerIdentity, maximumOwnerAuthenticationAge: 10_000)
     let session = try authority.authenticate(connectionID: "connection", peer: peer, credential: credential, now: 1_000)
     return PaymentFixture(directory: directory, databasePath: directory.appendingPathComponent("journal.sqlite").path,
@@ -281,6 +281,61 @@ private func paymentFixture(approvalRequired: Bool = false,
     #expect(try f.state().payments.first?.evidence.contains { $0.source == "liveFirstAdmissionRefusal" && $0.valid } == true)
     await #expect(throws: PaymentFailure.unavailable) {
         try await f.engine.get(operationID: id, session: f.session, connectionID: "connection", peer: f.peer)
+    }
+}
+
+@Test func retiredMCPContinuationRetainsLiabilityAndRequiresExplicitOwnerRelayAfterReopen() async throws {
+    let f = try paymentFixture(); defer { try? FileManager.default.removeItem(at: f.directory) }
+    let id = try await f.prepare()
+    _ = try await f.engine.submit(operationID: id, session: f.session, connectionID: "connection", peer: f.peer)
+    try await f.wait(id, disposition: .uncertain)
+    await f.engine.shutdown()
+
+    // Seed a synthetic pre-retirement store after draining the original writer.
+    // Ordinary production transactions cannot change a retained grant's profile.
+    var legacy = try f.state()
+    legacy.authorization.grants[0].peerProfile = .mcp
+    try f.journal.write(legacy)
+    try f.anchor.write(ContinuityAnchor(committed: legacy.reference()))
+    let original = try #require(legacy.payments.first { $0.id == id })
+    let journal = try SQLiteJournal(path: f.databasePath)
+    let continuity = ContinuityCoordinator(database: journal, anchor: PaymentFileAnchor(f.anchor.path))
+    #expect(try continuity.startup() == legacy.canonicalized())
+    let boundary = PaymentBoundaryFixture(f.clock)
+    let restarted = PaymentEngine(continuity: continuity, authorityPolicy: f.policy, boundary: boundary, clock: f.clock)
+    do {
+        f.clock.advance(31)
+        await restarted.continuePending()
+        try await waitBoundary {
+            (try? continuity.inspect { $0.payments.first { $0.id == id }?.blocker == "staleContext" }) == true
+        }
+        let blocked = try continuity.inspect { $0 }
+        let retained = try #require(blocked.payments.first { $0.id == id })
+        #expect(boundary.observationCount == 1)
+        #expect(boundary.signingCount == 0 && boundary.preflightCount == 0 && boundary.sentPayments.isEmpty)
+        #expect(retained.id == original.id && retained.originGrantID == original.originGrantID)
+        #expect(retained.canonicalBytes == original.canonicalBytes && retained.transactionDigest == original.transactionDigest)
+        #expect(retained.attempts == original.attempts && retained.ordinaryAdmissions == original.ordinaryAdmissions)
+        #expect(retained.liabilityUnresolved && retained.disposition == .uncertain)
+        #expect(blocked.authorization == legacy.authorization && blocked.requests == legacy.requests)
+        #expect(blocked.gates == legacy.gates && blocked.custody == legacy.custody)
+
+        let command = try f.ownerCommand(id)
+        _ = try await restarted.authorizeRelay(command, owner: f.owner)
+        await restarted.shutdown()
+        let recovered = try continuity.inspect { $0 }
+        let relayed = try #require(recovered.payments.first { $0.id == id })
+        #expect(boundary.sentPayments.count == 1 && boundary.signingCount == 0)
+        #expect(boundary.sentPayments.first?.bytes == original.canonicalBytes)
+        #expect(relayed.id == original.id && relayed.canonicalBytes == original.canonicalBytes)
+        #expect(relayed.ordinaryAdmissions == original.ordinaryAdmissions && relayed.attempts.count == original.attempts.count + 1)
+        #expect(relayed.attempts.last?.route == "owner" && relayed.liabilityUnresolved)
+        #expect(recovered.requests.filter { $0.method == "prepare_payment" } == legacy.requests)
+        #expect(recovered.requests.filter { $0.method == "authorize_payment_relay" }.count == 1)
+        #expect(recovered.gates == legacy.gates && recovered.authorization == legacy.authorization)
+    } catch {
+        await restarted.shutdown()
+        throw error
     }
 }
 
@@ -851,13 +906,13 @@ private func reopenPaymentFixture(databasePath: String, anchorPath: String,
     let state = try #require(try journal.read())
     let ownerIdentity = SignedPeerIdentity(teamIdentifier: "fixture", signingIdentifier: "owner")
     let bridgeIdentity = SignedPeerIdentity(teamIdentifier: "fixture", signingIdentifier: "bridge")
-    let policy = AuthorityPolicy(bridge: bridgeIdentity, owner: ownerIdentity, accountIDs: ["account"],
+    let policy = AuthorityPolicy(appleIntegration: bridgeIdentity, owner: ownerIdentity, accountIDs: ["account"],
         capabilities: ["read", "prepare", "submit", "cancel"], ownerAuthenticationAge: 10_000)
     let peer = PeerEvidence(identity: bridgeIdentity, signatureValidated: true)
     let owner = OwnerAuthenticationEvidence(peer: PeerEvidence(identity: ownerIdentity, signatureValidated: true),
         authenticationSucceeded: true, authenticatedAt: 1_000)
     let credential = Data(repeating: 0x36, count: 32)
-    let session = try AuthorizationAuthority(ledger: state.authorization, expectedBridgeIdentity: bridgeIdentity,
+    let session = try AuthorizationAuthority(ledger: state.authorization, expectedAppleIntegrationIdentity: bridgeIdentity,
         trustedOwnerIdentity: ownerIdentity, maximumOwnerAuthenticationAge: 10_000).authenticate(
             connectionID: "connection", peer: peer, credential: credential, now: clock.read().wall)
     let boundary = PaymentBoundaryFixture(clock)

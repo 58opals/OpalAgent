@@ -147,7 +147,7 @@ private final class NativeOwnerEndpointFixture: @unchecked Sendable {
         journal = try SQLiteJournal(path: directory.appendingPathComponent("journal.sqlite").path)
         continuity = ContinuityCoordinator(database: journal, anchor: anchor)
         let owner = SignedPeerIdentity(teamIdentifier: "synthetic", signingIdentifier: "owner")
-        policy = AuthorityPolicy(bridge: .init(teamIdentifier: "synthetic", signingIdentifier: "bridge"), owner: owner,
+        policy = AuthorityPolicy(appleIntegration: .init(teamIdentifier: "synthetic", signingIdentifier: "bridge"), owner: owner,
             accountIDs: ["owner-account"], capabilities: ["read", "sync", "receive", "prepare", "submit", "cancel"], ownerAuthenticationAge: 30)
         connection = OwnerConnectionContext(connectionID: "owner-connection", peer: .init(identity: owner, signatureValidated: true))
         consent = NativeOwnerTestConsent(clock); boundary = NativeOwnerTestBoundary(clock)
@@ -178,7 +178,7 @@ private final class NativeOwnerEndpointFixture: @unchecked Sendable {
     func prepare(_ account: AccountScope, session: AuthorizationSession, key: String) async throws -> OperationSelector {
         let script = Data([0x76, 0xa9, 0x14]) + Data(repeating: 1, count: 20) + Data([0x88, 0xac])
         let result = try await engine.prepare(PaymentRequest(accountID: account.accountID, network: "mainnet", requestKey: key,
-            destinationScript: script, amount: 1_000), session: session, connectionID: "bridge", peer: .init(identity: policy.bridge, signatureValidated: true))
+            destinationScript: script, amount: 1_000), session: session, connectionID: "bridge", peer: .init(identity: policy.appleIntegration, signatureValidated: true))
         let id = result.payment.id
         let deadline = ContinuousClock.now + .seconds(5)
         while ContinuousClock.now < deadline {
@@ -200,7 +200,7 @@ func nativeOwnerSuspendedExactConsentRejectsChangedAuthorityWithoutEffect(_ chan
     let (wallet, account) = try await f.createEnabled()
     let issued = try await f.enroll(wallet)
     let authority = try f.authorities.get(f.continuity, f.policy)
-    let peer = PeerEvidence(identity: f.policy.bridge, signatureValidated: true)
+    let peer = PeerEvidence(identity: f.policy.appleIntegration, signatureValidated: true)
     let session = try authority.authenticate(connectionID: "bridge", peer: peer,
         credential: issued.credential.withBytes { $0 }, now: f.clock.read().wall)
     _ = try await f.call(.setApprovalPolicy(.init(wallet: wallet, expectedRevision: 1, approvalRequired: true)))

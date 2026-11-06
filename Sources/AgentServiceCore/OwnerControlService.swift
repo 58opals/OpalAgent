@@ -449,7 +449,7 @@ struct OwnerControlService: Sendable {
         try requirePeer(connection)
         guard proof.challenge.connectionID == connection.connectionID else { throw ServiceProblem(.unavailable) }
         let authority = AuthorizationAuthority(ledger: AuthorizationLedger(walletID: "owner", network: "owner", generation: 0, grants: []),
-            expectedBridgeIdentity: policy.bridge, trustedOwnerIdentity: policy.owner, maximumOwnerAuthenticationAge: policy.ownerAuthenticationAge, expectedAppleIntegrationIdentity: policy.appleIntegration)
+            expectedAppleIntegrationIdentity: policy.appleIntegration, trustedOwnerIdentity: policy.owner, maximumOwnerAuthenticationAge: policy.ownerAuthenticationAge)
         try authority.requireOwner(owner: OwnerAuthenticationEvidence(peer: connection.peer, authenticationSucceeded: true,
             authenticatedAt: proof.authenticatedAt), now: clock.read().wall)
     }

@@ -792,8 +792,8 @@ actor PaymentEngine {
     }
 
     private static func authority(_ state: CanonicalState, policy: AuthorityPolicy) -> AuthorizationAuthority {
-        AuthorizationAuthority(ledger: state.authorization, expectedBridgeIdentity: policy.bridge,
-            trustedOwnerIdentity: policy.owner, maximumOwnerAuthenticationAge: policy.ownerAuthenticationAge, expectedAppleIntegrationIdentity: policy.appleIntegration)
+        AuthorizationAuthority(ledger: state.authorization, expectedAppleIntegrationIdentity: policy.appleIntegration,
+            trustedOwnerIdentity: policy.owner, maximumOwnerAuthenticationAge: policy.ownerAuthenticationAge)
     }
     private static func requireEnabled(_ state: CanonicalState) throws {
         guard state.mode == .enabled, state.history == .complete, state.custody != nil,
@@ -820,6 +820,7 @@ actor PaymentEngine {
                                         policy: AuthorityPolicy, now: Int64, requireOriginalPolicy: Bool = true, capability: String = "submit") throws {
         try requireEnabled(state)
         guard let id = payment.originGrantID, let grant = state.authorization.grants.first(where: { $0.id == id }),
+              grant.peerProfile == .appleAutomation,
               !grant.revoked, !grant.expiredObserved, grant.expiresAt.map({ now < $0 }) ?? true,
               grant.credentialGeneration == payment.originCredentialGeneration,
               state.authorization.generation == payment.walletGeneration,

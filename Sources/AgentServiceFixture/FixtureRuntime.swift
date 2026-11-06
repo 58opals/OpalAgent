@@ -37,7 +37,7 @@ final class FixtureTrace: @unchecked Sendable {
     }
     func emit(event: String, method: CapabilityMethod? = nil, status: String? = nil, relayCount: Int) throws {
         try lock.withLock {
-            guard ["fixture-ready", "capability-call", "fixture-stop", "stdio-output-send-failed"].contains(event),
+            guard ["fixture-ready", "capability-call", "fixture-stop"].contains(event),
                   status.map({ ["succeeded", "rejected"].contains($0) }) ?? true else { throw FixtureFailure.fixtureUnavailable }
             var data = try JSONEncoder().encode(Event(event: event, method: method?.rawValue, status: status, relayCount: relayCount))
             data.append(10)
@@ -97,7 +97,7 @@ final class FixtureRuntime: @unchecked Sendable {
         try createFreshTemporaryDirectory(directory)
         return try await assemble(directory: directory.appendingPathComponent("state", isDirectory: true),
             itemsPath: directory.appendingPathComponent("synthetic-keychain.json"),
-            group: "synthetic.protocol-fixture." + UUID().uuidString, scenario: scenario, tracePath: tracePath,
+            group: "synthetic.service-fixture." + UUID().uuidString, scenario: scenario, tracePath: tracePath,
             traceDirectory: directory)
     }
 
@@ -110,7 +110,7 @@ final class FixtureRuntime: @unchecked Sendable {
         guard !recoveryOnly || resume else { throw FixtureFailure.invalidArguments }
         return try await assemble(directory: ownership.directory,
             itemsPath: ownership.namespace.appendingPathComponent("synthetic-keychain.json"),
-            group: "synthetic.protocol-fixture." + ownership.runID.uuidString,
+            group: "synthetic.service-fixture." + ownership.runID.uuidString,
             scenario: .uncertain, resume: resume, credential: credential, consent: consent,
             clock: clock, phases: phases, recoveryOnly: recoveryOnly, beforeStart: beforeStart,
             manifest: resume ? ownership.storeManifest() : nil)
@@ -134,8 +134,8 @@ final class FixtureRuntime: @unchecked Sendable {
             accountID = try await accounts.deriveAccount(mnemonic: FixtureSeedAccountProvider.mnemonic, network: "mainnet").accountID
         }
         let policy = AuthorityPolicy(
-            bridge: SignedPeerIdentity(teamIdentifier: "synthetic-protocol-fixture", signingIdentifier: "integration"),
-            owner: SignedPeerIdentity(teamIdentifier: "synthetic-protocol-fixture", signingIdentifier: "owner"),
+            appleIntegration: SignedPeerIdentity(teamIdentifier: "synthetic-service-fixture", signingIdentifier: "integration"),
+            owner: SignedPeerIdentity(teamIdentifier: "synthetic-service-fixture", signingIdentifier: "owner"),
             accountIDs: [accountID], capabilities: ["read", "sync", "receive", "prepare", "submit", "cancel"],
             ownerAuthenticationAge: 30)
         let keys = try FixtureKeychainOperations(path: itemsPath, group: group, resume: resume)
@@ -216,7 +216,7 @@ final class FixtureRuntime: @unchecked Sendable {
                     guard case .setApprovalPolicy = try await bootstrap.call(.setApprovalPolicy(.init(wallet: wallet, expectedRevision: 1, approvalRequired: true))) else { throw FixtureFailure.fixtureUnavailable }
                 }
                 guard case .enrollIntegration(let value) = try await bootstrap.call(.enrollIntegration(try EnrollmentRequest(wallet: wallet,
-                    integrationID: "protocol-fixture-integration", accountIDs: [account.accountID], scopes: [.read, .sync, .receive, .prepare, .submit, .cancel]))) else { throw FixtureFailure.fixtureUnavailable }
+                    integrationID: "service-fixture-integration", accountIDs: [account.accountID], scopes: [.read, .sync, .receive, .prepare, .submit, .cancel]))) else { throw FixtureFailure.fixtureUnavailable }
                 issued = value
             }
             let state = try inspection.inspect { $0 }
@@ -256,7 +256,7 @@ final class FixtureRuntime: @unchecked Sendable {
     private static func validate(_ state: CanonicalState, custody: WalletCustodyRecord, manifest: FixtureStoreManifest) throws {
         guard state.installationID == manifest.installationID, custody.walletID == manifest.walletID,
               custody.accountID == manifest.accountID, custody.profile == manifest.profile, custody.network == "mainnet",
-              state.authorization.grants.contains(where: { $0.id == manifest.grantID && $0.integrationID == "protocol-fixture-integration" }) else { throw FixtureFailure.fixtureUnavailable }
+              state.authorization.grants.contains(where: { $0.id == manifest.grantID && $0.integrationID == "service-fixture-integration" }) else { throw FixtureFailure.fixtureUnavailable }
     }
     func inspect<T>(_ body: (CanonicalState) throws -> T) throws -> T { try inspection.inspect(body) }
     func state() throws -> CanonicalState { try inspect { $0 } }
@@ -272,8 +272,8 @@ final class FixtureRuntime: @unchecked Sendable {
     private static func openSession(endpoints: FixtureEndpointRegistry, policy: AuthorityPolicy, credential: Data,
                                     chain: FixturePublicChain, trace: FixtureTrace?) async throws -> FixtureClientSession {
         guard credential.count == 32 else { throw FixtureFailure.invalidArguments }
-        let handlers = try endpoints.endpoint(.integration)
-        let connection = try await handlers.connect(connectionID: UUID().uuidString, peer: PeerEvidence(identity: policy.bridge, signatureValidated: true))
+        let handlers = try endpoints.endpoint(.appleAutomation)
+        let connection = try await handlers.connect(connectionID: UUID().uuidString, peer: PeerEvidence(identity: policy.appleIntegration, signatureValidated: true))
         do { try await handlers.authenticate(credential, connection: connection) }
         catch { connection.invalidate(); await handlers.disconnect(connection); throw error }
         return FixtureClientSession(handlers: handlers, connection: connection, chain: chain, trace: trace)

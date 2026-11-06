@@ -170,7 +170,7 @@ struct WalletSeedVaultTests {
     @Test func forgedOwnerCannotCreateInspectRecoverOrEnable() async throws {
         let fixture = try SeedControlFixture()
         defer { fixture.remove() }
-        let forged = OwnerAuthenticationEvidence(peer: PeerEvidence(identity: fixture.policy.bridge, signatureValidated: true),
+        let forged = OwnerAuthenticationEvidence(peer: PeerEvidence(identity: fixture.policy.appleIntegration, signatureValidated: true),
             authenticationSucceeded: true, authenticatedAt: 10)
         await #expect(throws: AuthorizationFailure.untrustedPeer) {
             try await fixture.control.createNew(vault: seedVault(), network: "mainnet", owner: forged, now: 10)
@@ -242,12 +242,12 @@ struct WalletSeedVaultTests {
         let custody = try await fixture.control.createNew(vault: vault, network: "mainnet", owner: fixture.owner, now: 10)
         let mnemonic = try await vault.open(custody)
         _ = try fixture.control.enable(vault: vault, owner: fixture.owner, now: 10)
-        let policy = AuthorityPolicy(bridge: fixture.policy.bridge, owner: fixture.policy.owner,
+        let policy = AuthorityPolicy(appleIntegration: fixture.policy.appleIntegration, owner: fixture.policy.owner,
             accountIDs: [custody.accountID], capabilities: ["read", "prepare", "submit"], ownerAuthenticationAge: 20)
         let authority = try ServiceAuthority(continuity: fixture.continuity, policy: policy)
         let issued = try authority.enroll(id: "race-grant", integrationID: "race-integration",
             accounts: [custody.accountID], capabilities: ["read", "prepare", "submit"], expiry: nil, owner: fixture.owner, now: 10)
-        let peer = PeerEvidence(identity: policy.bridge, signatureValidated: true)
+        let peer = PeerEvidence(identity: policy.appleIntegration, signatureValidated: true)
         let session = try authority.authenticate(connectionID: "race", peer: peer, credential: issued.rawValue, now: 10)
         let prior = try #require(try fixture.journal.read())
         let gate = SeedDerivationGate()
@@ -445,7 +445,7 @@ private struct SeedControlFixture {
         journal = try SQLiteJournal(path: databasePath) { try anchor.injectSQL($0) }
         continuity = ContinuityCoordinator(database: journal, anchor: anchor)
         let ownerIdentity = SignedPeerIdentity(teamIdentifier: "synthetic", signingIdentifier: "owner")
-        policy = AuthorityPolicy(bridge: SignedPeerIdentity(teamIdentifier: "synthetic", signingIdentifier: "bridge"),
+        policy = AuthorityPolicy(appleIntegration: SignedPeerIdentity(teamIdentifier: "synthetic", signingIdentifier: "bridge"),
             owner: ownerIdentity, accountIDs: [], capabilities: [], ownerAuthenticationAge: 20)
         owner = OwnerAuthenticationEvidence(peer: PeerEvidence(identity: ownerIdentity, signatureValidated: true),
             authenticationSucceeded: true, authenticatedAt: 10)

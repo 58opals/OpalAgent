@@ -110,7 +110,7 @@ private final class DiscoveryFixture: @unchecked Sendable {
         journal = try SQLiteJournal(path: directory.appendingPathComponent("journal.sqlite").path)
         continuity = ContinuityCoordinator(database: journal, anchor: anchor)
         let owner = SignedPeerIdentity(teamIdentifier: "synthetic", signingIdentifier: "owner")
-        policy = AuthorityPolicy(bridge: .init(teamIdentifier: "synthetic", signingIdentifier: "bridge"), owner: owner,
+        policy = AuthorityPolicy(appleIntegration: .init(teamIdentifier: "synthetic", signingIdentifier: "bridge"), owner: owner,
             accountIDs: ["discovery-account"], capabilities: ["read", "sync", "receive", "prepare", "submit", "cancel"], ownerAuthenticationAge: 30)
         let effects = self.effects
         let vault = WalletSeedVault(keys: InjectedWrappingKeySource(read: {
@@ -153,14 +153,14 @@ private final class DiscoveryFixture: @unchecked Sendable {
             throw DiscoveryFixtureFailure.unexpectedResult
         }
         return try authorities.get(continuity, policy).authenticate(connectionID: "discovery-bridge",
-            peer: PeerEvidence(identity: policy.bridge, signatureValidated: true),
+            peer: PeerEvidence(identity: policy.appleIntegration, signatureValidated: true),
             credential: issued.credential.withBytes { $0 }, now: 1_000)
     }
     func prepared(_ session: AuthorizationSession, key: Int) async throws -> String {
         let requestKey = String(repeating: "0", count: 31) + String(key, radix: 16)
         let result = try await payments.prepare(.init(accountID: "discovery-account", network: "mainnet", requestKey: requestKey,
             destinationScript: Data([0x76, 0xa9, 0x14]) + Data(repeating: 1, count: 20) + Data([0x88, 0xac]), amount: 1_000),
-            session: session, connectionID: "discovery-bridge", peer: PeerEvidence(identity: policy.bridge, signatureValidated: true))
+            session: session, connectionID: "discovery-bridge", peer: PeerEvidence(identity: policy.appleIntegration, signatureValidated: true))
         let deadline = ContinuousClock.now + .seconds(5)
         while ContinuousClock.now < deadline {
             if try continuity.inspect({ $0.payments.first { $0.id == result.payment.id }?.disposition }) == .prepared { return result.payment.id }
@@ -171,7 +171,7 @@ private final class DiscoveryFixture: @unchecked Sendable {
     func cancelled(_ session: AuthorizationSession, key: Int) async throws -> String {
         let id = try await prepared(session, key: key)
         _ = try await payments.cancel(operationID: id, session: session, connectionID: "discovery-bridge",
-            peer: PeerEvidence(identity: policy.bridge, signatureValidated: true))
+            peer: PeerEvidence(identity: policy.appleIntegration, signatureValidated: true))
         return id
     }
     func page(_ client: OwnerControlClient, wallet: WalletScope, limit: Int = 40, cursor: String? = nil) async throws -> OwnerPaymentPage {
@@ -211,7 +211,7 @@ func ownerDiscoveryFindsCreatedOrRestoredAccountWithoutGrantOrReadEffects(_ rest
     _ = try await f.client().call(.setApprovalPolicy(.init(wallet: wallet, expectedRevision: 1, approvalRequired: true)))
     let pending = try await f.prepared(session, key: 2)
     _ = try await f.payments.submit(operationID: pending, session: session, connectionID: "discovery-bridge",
-        peer: PeerEvidence(identity: f.policy.bridge, signatureValidated: true))
+        peer: PeerEvidence(identity: f.policy.appleIntegration, signatureValidated: true))
     let before = try f.continuity.inspect { try $0.reference() }
     let effects = f.effects.counts
     f.consent.rejectFurtherConsent()
@@ -274,7 +274,7 @@ func ownerDiscoveryFindsCreatedOrRestoredAccountWithoutGrantOrReadEffects(_ rest
 @Test func ownerDiscoveryRequiresVerifiedLivePeerAndTrustedContinuity() async throws {
     let f = try DiscoveryFixture(); defer { f.remove() }
     let wallet = try await f.create()
-    let wrong = f.client(connection: f.connection(peer: PeerEvidence(identity: f.policy.bridge, signatureValidated: true)))
+    let wrong = f.client(connection: f.connection(peer: PeerEvidence(identity: f.policy.appleIntegration, signatureValidated: true)))
     let connection = f.connection()
     connection.invalidate()
     let invalidated = f.client(connection: connection)

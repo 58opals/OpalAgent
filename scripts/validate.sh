@@ -38,9 +38,9 @@ test_command() {
         --force-resolved-versions --jobs 2 --no-parallel "$@"
 }
 test_command list >"$work/discovered"
-grep -E '^Agent(MCPTests|NativeIPCTests|ProtocolIntegrationTests|ClientTests|AppIntentsTests|ServiceCoreTests)[.]' "$work/discovered" >"$work/all"
+grep -E '^Agent(NativeIPCTests|ServiceIntegrationTests|ClientTests|AppIntentsTests|ServiceCoreTests)[.]' "$work/discovered" >"$work/all"
 case "$lane" in
-    develop) filter='^Agent(ClientTests|NativeIPCTests|MCPTests|AppIntentsTests)[.]|[.]AuthorizationTests/'
+    develop) filter='^Agent(ClientTests|NativeIPCTests|AppIntentsTests)[.]|[.]AuthorizationTests/'
         grep -E -- "$filter" "$work/all" >"$work/selected" || { printf '%s\n' 'Development selection matched no tests.' >&2; exit 1; } ;;
     focused)
         grep -F -- "$literal" "$work/all" >"$work/selected" || { printf '%s\n' 'Focused identifier matched no tests.' >&2; exit 1; }

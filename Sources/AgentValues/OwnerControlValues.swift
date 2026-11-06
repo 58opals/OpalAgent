@@ -49,7 +49,7 @@ public struct EnrollmentRequest: Sendable, Equatable {
     public let expiresAt: Int64?
     public let peerProfile: IntegrationPeerProfile
     public init(wallet: WalletScope, integrationID: String, accountIDs: [String], scopes: [IntegrationScope], expiresAt: Int64? = nil,
-                peerProfile: IntegrationPeerProfile = .mcp) throws {
+                peerProfile: IntegrationPeerProfile = .appleAutomation) throws {
         guard ownerIdentifier(integrationID), !accountIDs.isEmpty, accountIDs.allSatisfy(ownerIdentifier),
               Set(accountIDs).count == accountIDs.count, !scopes.isEmpty, Set(scopes).count == scopes.count,
               expiresAt.map({ $0 > 0 }) ?? true else { throw CapabilityFailure.invalidRequest }
@@ -171,7 +171,7 @@ public struct GrantProjection: Codable, Sendable, Equatable {
     public let state: GrantState
     public let peerProfile: IntegrationPeerProfile
     public init(selector: GrantSelector, integrationID: String, accountIDs: [String], scopes: [IntegrationScope],
-                expiresAt: Int64?, credentialGeneration: UInt64, state: GrantState, peerProfile: IntegrationPeerProfile = .mcp) {
+                expiresAt: Int64?, credentialGeneration: UInt64, state: GrantState, peerProfile: IntegrationPeerProfile = .appleAutomation) {
         self.selector = selector; self.integrationID = integrationID; self.accountIDs = accountIDs; self.scopes = scopes
         self.expiresAt = expiresAt; self.credentialGeneration = credentialGeneration; self.state = state; self.peerProfile = peerProfile
     }

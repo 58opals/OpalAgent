@@ -13,11 +13,11 @@ struct GrantRecord: Codable, Equatable, Sendable {
     var expiresAt: Int64?
     var revoked: Bool
     var expiredObserved: Bool = false
-    var peerProfile: IntegrationPeerProfile = .mcp
+    var peerProfile: IntegrationPeerProfile = .appleAutomation
 
     init(id: String, integrationID: String, accountIDs: [String], capabilities: [String], credentialDigest: Data,
          credentialGeneration: UInt64, expiresAt: Int64?, revoked: Bool, expiredObserved: Bool = false,
-         peerProfile: IntegrationPeerProfile = .mcp) {
+         peerProfile: IntegrationPeerProfile = .appleAutomation) {
         self.id = id; self.integrationID = integrationID; self.accountIDs = accountIDs; self.capabilities = capabilities
         self.credentialDigest = credentialDigest; self.credentialGeneration = credentialGeneration
         self.expiresAt = expiresAt; self.revoked = revoked; self.expiredObserved = expiredObserved; self.peerProfile = peerProfile
@@ -158,20 +158,17 @@ enum AuthorizationFailure: Error, Equatable {
 
 struct AuthorizationAuthority: Sendable {
     private(set) var ledger: AuthorizationLedger
-    let expectedBridgeIdentity: SignedPeerIdentity
-    let expectedAppleIntegrationIdentity: SignedPeerIdentity?
+    let expectedAppleIntegrationIdentity: SignedPeerIdentity
     let trustedOwnerIdentity: SignedPeerIdentity
     let maximumOwnerAuthenticationAge: Int64
 
     init(
         ledger: AuthorizationLedger,
-        expectedBridgeIdentity: SignedPeerIdentity,
+        expectedAppleIntegrationIdentity: SignedPeerIdentity,
         trustedOwnerIdentity: SignedPeerIdentity,
-        maximumOwnerAuthenticationAge: Int64,
-        expectedAppleIntegrationIdentity: SignedPeerIdentity? = nil
+        maximumOwnerAuthenticationAge: Int64
     ) {
         self.ledger = ledger.canonicalized()
-        self.expectedBridgeIdentity = expectedBridgeIdentity
         self.expectedAppleIntegrationIdentity = expectedAppleIntegrationIdentity
         self.trustedOwnerIdentity = trustedOwnerIdentity
         self.maximumOwnerAuthenticationAge = maximumOwnerAuthenticationAge
@@ -198,7 +195,7 @@ struct AuthorizationAuthority: Sendable {
         expiresAt: Int64?,
         owner: OwnerAuthenticationEvidence,
         now: Int64,
-        peerProfile: IntegrationPeerProfile = .mcp
+        peerProfile: IntegrationPeerProfile = .appleAutomation
     ) throws -> IssuedCredential {
         try requireOwner(owner: owner, now: now)
         _ = try integrationIdentity(for: peerProfile)
@@ -244,6 +241,7 @@ struct AuthorizationAuthority: Sendable {
         try requireOwner(owner: owner, now: now)
         let index = try grantIndex(id: id)
         try validateGrant(ledger.grants[index], now: now)
+        _ = try integrationIdentity(for: ledger.grants[index].peerProfile)
         guard ledger.grants[index].credentialGeneration < UInt64.max else {
             ServiceDiagnostics.authorizationDenied(.invalidRequest); throw AuthorizationFailure.invalidRequest
         }
@@ -329,10 +327,10 @@ struct AuthorizationAuthority: Sendable {
 
     private func integrationIdentity(for profile: IntegrationPeerProfile) throws -> SignedPeerIdentity {
         switch profile {
-        case .mcp: return expectedBridgeIdentity
-        case .appleAutomation:
-            guard let expectedAppleIntegrationIdentity else { ServiceDiagnostics.authorizationDenied(.untrustedPeer); throw AuthorizationFailure.untrustedPeer }
-            return expectedAppleIntegrationIdentity
+        case .mcp:
+            ServiceDiagnostics.authorizationDenied(.untrustedPeer)
+            throw AuthorizationFailure.untrustedPeer
+        case .appleAutomation: return expectedAppleIntegrationIdentity
         }
     }
 

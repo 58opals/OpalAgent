@@ -1,12 +1,12 @@
 import AgentValues
 import Foundation
 import Testing
-@testable import AgentProtocolFixture
+@testable import AgentServiceFixture
 
 @Test(arguments: ["/private/tmp", FileManager.default.temporaryDirectory.path])
-func syntheticFixtureAcceptsLiteralCLIFileURLsWithoutDirectoryHint(_ parent: String) async throws {
-    let path = parent + "/opal-agent-cli-path-" + UUID().uuidString
-    // These are exactly the CLI parser's constructors, evaluated before the directory exists.
+func syntheticFixtureAcceptsLiteralFileURLsWithoutDirectoryHint(_ parent: String) async throws {
+    let path = parent + "/opal-agent-service-path-" + UUID().uuidString
+    // File URLs created before the disposable directory exists must retain their intended path.
     let directory = URL(fileURLWithPath: path)
     let trace = URL(fileURLWithPath: path + "/trace.jsonl")
     #expect(!directory.hasDirectoryPath)
@@ -14,7 +14,7 @@ func syntheticFixtureAcceptsLiteralCLIFileURLsWithoutDirectoryHint(_ parent: Str
     do {
         #expect(FileManager.default.fileExists(atPath: trace.path))
         guard case .listWallets(let wallets) = try await runtime.client.call(.listWallets(try PageRequest())) else {
-            throw WireFixtureFailure.invalidReply
+            throw ServiceFixtureFailure.invalidReply
         }
         #expect(wallets.items.count == 1 && runtime.chain.counts.relays == 0)
         await runtime.shutdown()

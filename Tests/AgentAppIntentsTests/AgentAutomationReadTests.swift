@@ -1,6 +1,6 @@
 // AgentAutomationReadTests.swift
 
-import AgentAppIntents
+@testable import AgentAppIntents
 import AgentClient
 import AgentValues
 import Foundation
@@ -11,9 +11,9 @@ private let readScope = try! AccountScope(wallet: readWallet, accountID: "author
 private let readObservation = SnapshotObservation(providerID: "provider", viewID: "view", chainTip: "tip", sequence: 8,
                                                   observedAt: 100, generation: 2, fresh: false, complete: true)
 
-private func readBinding() throws -> AgentAutomationBinding {
+private func readBinding(scopes: [IntegrationScope] = [.read]) throws -> AgentAutomationBinding {
     try AgentAutomationBinding(wallet: readWallet, integrationID: "automation-integration", grantID: "automation-grant",
-        walletGeneration: 2, credentialGeneration: 1, accountIDs: [readScope.accountID], scopes: [.read])
+        walletGeneration: 2, credentialGeneration: 1, accountIDs: [readScope.accountID], scopes: scopes)
 }
 
 private actor ReadAccess: AgentAutomationAccess {
@@ -25,7 +25,9 @@ private actor ReadAccess: AgentAutomationAccess {
     private var holdUnlockCheck = false
     private var unlockCheckHeld = false
     private var unlockContinuation: CheckedContinuation<Void, Never>?
-    init(transport: ReadTransport) throws { self.transport = transport; self.binding = try readBinding() }
+    init(transport: ReadTransport, scopes: [IntegrationScope] = [.read]) throws {
+        self.transport = transport; self.binding = try readBinding(scopes: scopes)
+    }
     func isKnownUnlocked() async -> Bool {
         let result = unlocked
         if holdUnlockCheck {
@@ -55,7 +57,10 @@ private actor ReadAccess: AgentAutomationAccess {
 
 private actor ReadTransport: CapabilityTransport {
     enum Mismatch: Sendable, Equatable { case none, wallet, account, duplicate }
+    enum Inconsistency: Sendable { case none, changedStatus, balanceObservation, balanceReadiness }
     let observation: SnapshotObservation?
+    let inconsistency: Inconsistency
+    let amount: Int64
     let mismatch: Mismatch
     let nextCursor: String?
     let holdBalance: Bool
@@ -64,8 +69,10 @@ private actor ReadTransport: CapabilityTransport {
     private var released = false
     private var releaseContinuation: CheckedContinuation<Void, Never>?
     init(observation: SnapshotObservation? = readObservation, mismatch: Mismatch = .none,
-         nextCursor: String? = nil, holdBalance: Bool = false) {
+         nextCursor: String? = nil, holdBalance: Bool = false,
+         inconsistency: Inconsistency = .none, amount: Int64 = 191) {
         self.observation = observation; self.mismatch = mismatch; self.nextCursor = nextCursor; self.holdBalance = holdBalance
+        self.inconsistency = inconsistency; self.amount = amount
     }
     func send(_ request: CapabilityRequest) async throws -> CapabilityResponse {
         methods.append(request.call.method)
@@ -80,13 +87,19 @@ private actor ReadTransport: CapabilityTransport {
             result = .listAccounts(AccountList(wallet: wallet,
                 page: CapabilityPage(items: mismatch == .duplicate ? [item, item] : [item], nextCursor: nextCursor)))
         case .getSyncStatus(let account):
+            let observation = inconsistency == .changedStatus && methods.filter({ $0 == .getSyncStatus }).count == 2 ? nil : self.observation
             result = .getSyncStatus(SyncStatusProjection(account: account, observation: observation,
                 readiness: observation == nil ? .unavailable : .init(state: .blocked, blockers: [.staleEvidence])))
         case .getBalance(let account):
             if holdBalance && !released { held = true; await withCheckedContinuation { releaseContinuation = $0 } }
-            let observed = try #require(observation)
-            result = .getBalance(BalanceProjection(account: account, totalSatoshis: 191, observation: observed,
-                readiness: .init(state: .blocked, blockers: [.staleEvidence])))
+            var observed = try #require(observation)
+            if inconsistency == .balanceObservation {
+                observed = SnapshotObservation(providerID: observed.providerID, viewID: "changed-view", chainTip: observed.chainTip,
+                    sequence: observed.sequence, observedAt: observed.observedAt, generation: observed.generation,
+                    fresh: observed.fresh, complete: observed.complete)
+            }
+            result = .getBalance(BalanceProjection(account: account, totalSatoshis: amount, observation: observed,
+                readiness: inconsistency == .balanceReadiness ? .unavailable : .init(state: .blocked, blockers: [.staleEvidence])))
         default:
             Issue.record("An observational adapter attempted an effect or unrelated read.")
             throw ClientFailure.unavailable
@@ -121,16 +134,20 @@ private actor ReadTransport: CapabilityTransport {
     #expect(methods == [.listAccounts, .listAccounts, .listAccounts])
 }
 
-@Test func cachedInspectionPreservesExactSatoshisAndStaleEvidenceWithoutSync() async throws {
-    let transport = ReadTransport(); let access = try ReadAccess(transport: transport)
+@Test(arguments: [Int64(0), 191, 2_100_000_000_000_000])
+func cachedInspectionPreservesExactSatoshisAndStaleEvidenceWithoutSync(amount: Int64) async throws {
+    let transport = ReadTransport(amount: amount); let access = try ReadAccess(transport: transport)
     let reader = AgentAutomationReader(access: access)
     let accounts = try await reader.accounts()
     let account = try #require(accounts.first)
     let result = try await reader.inspect(accountID: account.id)
-    #expect(result.account?.id == account.id && result.amountSatoshis == 191 && result.balanceAvailable)
+    #expect(result.account?.id == account.id && result.amountSatoshis == Int(exactly: amount) && result.balanceAvailable)
     #expect(result.fresh == false && result.complete == true && result.observedAt == 100 && result.chainTip == "tip")
     #expect(result.readiness == "blocked" && result.blockers == ["staleEvidence"])
     #expect(result.id.count == 64 && result.id != account.id)
+    let summary = String(localized: result.inspectionSummary)
+    #expect(summary.filter(\.isNumber) == String(amount) && summary.contains("mainnet") && summary.contains("stale"))
+    #expect(summary.contains("complete") && summary.contains("blocked") && !summary.contains("spendable"))
     let methods = await transport.methods
     #expect(methods == [.listAccounts, .listAccounts, .getSyncStatus, .getBalance, .getSyncStatus])
 }
@@ -143,6 +160,9 @@ private actor ReadTransport: CapabilityTransport {
     let result = try await reader.inspect(accountID: account.id)
     #expect(!result.balanceAvailable && result.amountSatoshis == nil && result.fresh == nil && result.complete == nil)
     #expect(result.observedAt == nil && result.chainTip == nil && result.readiness == "unavailable")
+    let summary = String(localized: result.inspectionSummary)
+    #expect(summary.contains("No cached balance") && summary.contains("mainnet") && summary.contains("unavailable"))
+    #expect(!summary.contains("0 satoshis"))
     let methods = await transport.methods
     #expect(methods == [.listAccounts, .listAccounts, .getSyncStatus])
 }
@@ -222,4 +242,43 @@ private func lockOrRevocationAfterSuspensionPreventsFinancialDisclosure(_ invali
     fields["walletGeneration"] = 2; fields["owner"] = true
     let elevated = try JSONSerialization.data(withJSONObject: fields)
     #expect(throws: AgentAutomationFailure.invalidReference) { try JSONDecoder().decode(AgentAutomationBinding.self, from: elevated) }
+}
+
+@Test(arguments: [ReadTransport.Inconsistency.changedStatus, .balanceObservation, .balanceReadiness])
+private func inconsistentInspectionNeverReturnsMixedFinancialFacts(_ inconsistency: ReadTransport.Inconsistency) async throws {
+    let transport = ReadTransport(inconsistency: inconsistency)
+    let reader = AgentAutomationReader(access: try ReadAccess(transport: transport))
+    let account = try #require(try await reader.accounts().first)
+    await #expect(throws: AgentAutomationFailure.staleContext) { try await reader.inspect(accountID: account.id) }
+    #expect(await transport.methods == [.listAccounts, .listAccounts, .getSyncStatus, .getBalance, .getSyncStatus])
+}
+
+@Test func inspectionAndAccountResolutionRequireReadScopeBeforeCapabilityCalls() async throws {
+    let transport = ReadTransport()
+    let reader = AgentAutomationReader(access: try ReadAccess(transport: transport, scopes: [.receive]))
+    await #expect(throws: AgentAutomationFailure.scopeDenied) { try await reader.accounts() }
+    await #expect(throws: AgentAutomationFailure.scopeDenied) { try await reader.inspect(accountID: "untrusted-account") }
+    #expect(await transport.methods.isEmpty)
+}
+
+@Test func freshIncompleteInspectionDoesNotClaimCompleteOrSpendableFunds() async throws {
+    let observation = SnapshotObservation(providerID: "provider", viewID: "view", chainTip: "tip", sequence: 9,
+        observedAt: 101, generation: 2, fresh: true, complete: false)
+    let transport = ReadTransport(observation: observation)
+    let reader = AgentAutomationReader(access: try ReadAccess(transport: transport))
+    let account = try #require(try await reader.accounts().first)
+    let result = try await reader.inspect(accountID: account.id)
+    let summary = String(localized: result.inspectionSummary)
+    #expect(result.amountSatoshis == 191 && result.fresh == true && result.complete == false)
+    #expect(summary.contains("fresh") && summary.contains("incomplete") && summary.contains("blocked"))
+    #expect(!summary.contains("spendable"))
+}
+
+@Test func unknownAccountCannotFallBackToTheFirstAuthorizedAccount() async throws {
+    let transport = ReadTransport()
+    let reader = AgentAutomationReader(access: try ReadAccess(transport: transport))
+    await #expect(throws: AgentAutomationFailure.invalidReference) {
+        try await reader.inspect(accountID: String(repeating: "f", count: 64))
+    }
+    #expect(await transport.methods == [.listAccounts])
 }

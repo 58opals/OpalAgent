@@ -237,7 +237,7 @@ private enum BootstrapRetainedOwner: CaseIterable { case facade, service }
 private enum BootstrapFailure: Error { case interrupted }
 private let bootstrapMnemonic = Data("synthetic bootstrap material".utf8)
 private let bootstrapPolicy = AuthorityPolicy(
-    bridge: .init(teamIdentifier: "synthetic", signingIdentifier: "bridge"),
+    appleIntegration: .init(teamIdentifier: "synthetic", signingIdentifier: "bridge"),
     owner: .init(teamIdentifier: "synthetic", signingIdentifier: "owner"),
     accountIDs: [], capabilities: ["read", "sync", "prepare", "submit"], ownerAuthenticationAge: 30)
 private var bootstrapOwner: OwnerAuthenticationEvidence {

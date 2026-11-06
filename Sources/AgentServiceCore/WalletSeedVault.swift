@@ -262,8 +262,8 @@ struct OwnerWalletControl: Sendable {
     private func requireOwner(_ owner: OwnerAuthenticationEvidence, now: Int64) throws {
         // Expected identity and authentication age come from trusted composition, never restored rows.
         let authority = AuthorizationAuthority(ledger: AuthorizationLedger(walletID: "owner-control", network: "owner-control", generation: 0, grants: []),
-            expectedBridgeIdentity: policy.bridge, trustedOwnerIdentity: policy.owner,
-            maximumOwnerAuthenticationAge: policy.ownerAuthenticationAge, expectedAppleIntegrationIdentity: policy.appleIntegration)
+            expectedAppleIntegrationIdentity: policy.appleIntegration, trustedOwnerIdentity: policy.owner,
+            maximumOwnerAuthenticationAge: policy.ownerAuthenticationAge)
         try authority.requireOwner(owner: owner, now: now)
     }
 }

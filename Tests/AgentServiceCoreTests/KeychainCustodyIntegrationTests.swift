@@ -313,7 +313,7 @@ private struct CustodyIntegrationAccounts: SeedAccountProvider {
 
 private func custodyIntegrationState() -> CanonicalState {
     let grant = GrantRecord(id: "grant", integrationID: "integration", accountIDs: ["account"],
-        capabilities: ["pay"], credentialDigest: Data([1, 2]), credentialGeneration: 3, expiresAt: nil, revoked: false)
+        capabilities: ["pay"], credentialDigest: Data(repeating: 1, count: 32), credentialGeneration: 3, expiresAt: nil, revoked: false)
     var state = CanonicalState(installationID: "installation",
         authorization: AuthorizationLedger(walletID: "wallet", network: "mainnet", generation: 3, grants: [grant]),
         commitID: "original", mode: .enabled, history: .complete)

@@ -14,7 +14,7 @@ private struct FixtureControllerConsent: OwnerConsentProvider {
     }
 }
 
-/// Closed development controls, not an owner transport or an MCP capability.
+/// Closed development controls for disposable fixture state.
 actor FixtureProcessController {
     private let runtime: FixtureRuntime
     private var owner: FixtureOwnerSession?
@@ -27,6 +27,11 @@ actor FixtureProcessController {
 
     func disconnectCurrent() async { await current?.close(); current = nil }
     func connect(_ credential: Data) async throws { current = try await runtime.openSession(credential: credential) }
+
+    func capabilityPacket(_ bytes: Data) async throws -> Data {
+        guard let current else { throw FixtureFailure.fixtureUnavailable }
+        return await current.packet(bytes)
+    }
 
     func integration(_ message: FixtureControlMessage) async throws -> PaymentOperation {
         let client: CapabilityClient

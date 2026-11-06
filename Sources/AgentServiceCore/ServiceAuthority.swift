@@ -3,15 +3,14 @@ import Foundation
 
 /// Source-only service boundary. Peer evidence and inventories must come from trusted adapters.
 struct AuthorityPolicy: Sendable {
-    let bridge: SignedPeerIdentity
     let owner: SignedPeerIdentity
     let accountIDs: Set<String>
     let capabilities: Set<String>
     let ownerAuthenticationAge: Int64
-    let appleIntegration: SignedPeerIdentity?
-    init(bridge: SignedPeerIdentity, owner: SignedPeerIdentity, accountIDs: Set<String>, capabilities: Set<String>,
-         ownerAuthenticationAge: Int64, appleIntegration: SignedPeerIdentity? = nil) {
-        self.bridge = bridge; self.owner = owner; self.accountIDs = accountIDs; self.capabilities = capabilities
+    let appleIntegration: SignedPeerIdentity
+    init(appleIntegration: SignedPeerIdentity, owner: SignedPeerIdentity, accountIDs: Set<String>, capabilities: Set<String>,
+         ownerAuthenticationAge: Int64) {
+        self.owner = owner; self.accountIDs = accountIDs; self.capabilities = capabilities
         self.ownerAuthenticationAge = ownerAuthenticationAge; self.appleIntegration = appleIntegration
     }
 }
@@ -27,7 +26,7 @@ final class ServiceAuthority: Sendable {
     }
 
     func enroll(id: String, integrationID: String, accounts: [String], capabilities: [String],
-                expiry: Int64?, owner: OwnerAuthenticationEvidence, now: Int64, peerProfile: IntegrationPeerProfile = .mcp) throws -> IssuedCredential {
+                expiry: Int64?, owner: OwnerAuthenticationEvidence, now: Int64, peerProfile: IntegrationPeerProfile = .appleAutomation) throws -> IssuedCredential {
         try withObservedExpirations(classification: "enrollment", now: now) { state, authority in
             let inventory = state.custody.map { Set([$0.accountID]) } ?? policy.accountIDs
             guard Set(accounts).isSubset(of: inventory),
@@ -109,8 +108,8 @@ final class ServiceAuthority: Sendable {
     }
 
     private func authority(for state: CanonicalState) -> AuthorizationAuthority {
-        AuthorizationAuthority(ledger: state.authorization, expectedBridgeIdentity: policy.bridge,
-            trustedOwnerIdentity: policy.owner, maximumOwnerAuthenticationAge: policy.ownerAuthenticationAge, expectedAppleIntegrationIdentity: policy.appleIntegration)
+        AuthorizationAuthority(ledger: state.authorization, expectedAppleIntegrationIdentity: policy.appleIntegration,
+            trustedOwnerIdentity: policy.owner, maximumOwnerAuthenticationAge: policy.ownerAuthenticationAge)
     }
 
     private func requireEnabled(_ state: CanonicalState) throws {

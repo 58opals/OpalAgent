@@ -1,6 +1,5 @@
 #if DEBUG
 import AgentClient
-import AgentMCP
 import AgentNativeIPC
 import AgentValues
 import CryptoKit
@@ -255,7 +254,7 @@ final class FixtureProcessSession: @unchecked Sendable {
             case "reenrollIntegration":
                 guard isController else { throw FixtureFailure.invalidArguments }
                 call = .enrollIntegration(try EnrollmentRequest(wallet: runtime.account.wallet,
-                    integrationID: "protocol-fixture-integration", accountIDs: [runtime.account.accountID],
+                    integrationID: "service-fixture-integration", accountIDs: [runtime.account.accountID],
                     scopes: [.read, .sync, .receive, .prepare, .submit, .cancel]))
             default: throw FixtureFailure.invalidArguments
             }
@@ -309,32 +308,13 @@ final class FixtureProcessSession: @unchecked Sendable {
     /// Stop, close and EOF share terminal admission closure. Releasing synthetic faults is
     /// a separate cleanup choice; the explicit stop proof keeps them held until parent release.
     private func startShutdown() async -> Task<Void, Never> { await runtime.beginShutdown() }
-    private func finish(server: MCPToolServer) async {
+    private func finish() async {
         let drain = await startShutdown()
         await consent.cancel(); await runtime.releaseFixtureFaults()
         await drain.value
-        await controller.close(); await server.stop()
+        await controller.close()
     }
     func run() async throws {
-        let server = MCPToolServer(client: runtime.client)
-        try await server.start(transport: FixtureStdioLifetime(base: BoundedStdioTransport(), ended: {
-            let drain = await self.startShutdown()
-            // Input termination also covers errors/cancellation; the parent proves OS-pipe EOF.
-            var closed = FixtureControlMessage(kind: "admissionClosed")
-            closed.epoch = self.epoch; closed.phase = "stdio-ended"
-            try? self.socket.send(closed)
-            await self.consent.cancel()
-            // The owned control reader can still release a held synthetic boundary.
-            // EOF closes admission but does not silently satisfy that separate test action.
-            await drain.value
-            var drained = FixtureControlMessage(kind: "assemblyDrained")
-            drained.epoch = self.epoch; drained.phase = "stdio-ended"
-            try? self.socket.send(drained)
-        }, outputSendFailed: {
-            var failed = FixtureControlMessage(kind: "outputSendFailed")
-            failed.epoch = self.epoch; failed.phase = "stdio-send-failed"
-            try? self.socket.send(failed)
-        }))
         var requests: [Task<Void, Never>] = []
         do {
             var usedIDs = Set<UUID>()
@@ -348,16 +328,24 @@ final class FixtureProcessSession: @unchecked Sendable {
                     closed.snapshot = try? snapshot(); closed.facts = try? facts(); try socket.send(closed)
                     requests.append(Task {
                         await drain.value
-                        await server.stop()
                         var complete = FixtureControlMessage(id: message.id, kind: "shutdownComplete")
                         complete.snapshot = try? self.snapshot(); complete.facts = try? self.facts()
                         try? self.socket.send(complete)
                     }); continue
                 case "close": break
                 case "consentDecision": try await consent.decide(message); continue
+                case "nativeCapability":
+                    guard integrationIDs.count < 256, !usedIDs.contains(message.id), integrationIDs.insert(message.id).inserted,
+                          let frame = message.nativeFrame else { throw FixtureFailure.invalidArguments }
+                    var reply = FixtureControlMessage(id: message.id, kind: "nativeCapability")
+                    reply.nativeFrame = try await controller.capabilityPacket(frame)
+                    try socket.send(reply); continue
                 case "integrationPrepare", "integrationSubmit", "integrationLookup":
                     guard integrationIDs.count < 256, !usedIDs.contains(message.id), integrationIDs.insert(message.id).inserted else { throw FixtureFailure.invalidArguments }
                     await integrationReply(message); continue
+                case "integrationDisconnect":
+                    await controller.disconnectCurrent()
+                    try socket.send(FixtureControlMessage(id: message.id, kind: "disconnected")); continue
                 case "integrationConnect":
                     guard integrationIDs.count < 256, !usedIDs.contains(message.id), integrationIDs.insert(message.id).inserted else { throw FixtureFailure.invalidArguments }
                     await controller.disconnectCurrent()
@@ -426,13 +414,13 @@ final class FixtureProcessSession: @unchecked Sendable {
             _ = await startShutdown()
             for request in requests { request.cancel() }; await consent.cancel(); await runtime.releaseFixtureFaults()
             for request in requests { await request.value }
-            await finish(server: server); socket.close()
+            await finish(); socket.close()
             throw error
         }
         _ = await startShutdown()
         for request in requests { request.cancel() }; await consent.cancel(); await runtime.releaseFixtureFaults()
         for request in requests { await request.value }
-        await finish(server: server); socket.close()
+        await finish(); socket.close()
     }
 }
 

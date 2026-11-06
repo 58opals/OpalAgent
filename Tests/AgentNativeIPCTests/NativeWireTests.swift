@@ -5,7 +5,7 @@ import Testing
 
 @Test func nativeFrameRejectsUnknownFieldsVersionCorrelationAndOversize() throws {
     let id = UUID()
-    let bytes = try NativeWire.frame(NativeHello(channel: .integration, connectionID: ""), kind: .hello, requestID: id)
+    let bytes = try NativeWire.frame(NativeHello(channel: .appleAutomation, connectionID: ""), kind: .hello, requestID: id)
     var object = try #require(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
     object["owner"] = true
     #expect(throws: NativeIPCFailure.malformedFrame) { try NativeWire.unpack(JSONSerialization.data(withJSONObject: object)) }
@@ -44,13 +44,13 @@ import Testing
 @Test func nativePolicyRequiresExactConfiguredIdentityAndDistinctChannels() throws {
     // Synthetic policy syntax only; these fixtures never qualify artifacts or establish a native connection.
     let service = try NativeSignedIdentity(teamIdentifier: "AAAAAAAAAA", signingIdentifier: "fixture.service")
-    let bridge = try NativeSignedIdentity(teamIdentifier: "AAAAAAAAAA", signingIdentifier: "fixture.bridge")
     let wallet = try NativeSignedIdentity(teamIdentifier: "AAAAAAAAAA", signingIdentifier: "fixture.wallet")
-    let policy = try NativeDeploymentPolicy(service: service, bridge: bridge, wallet: wallet,
-        integrationMachService: "fixture.integration", ownerMachService: "fixture.owner")
-    #expect(policy.peer(for: .integration) == bridge && policy.peer(for: .owner) == wallet)
+    let policy = try NativeDeploymentPolicy(service: service, wallet: wallet,
+        ownerMachService: "fixture.owner", appleIntegrationMachService: "fixture.apple")
+    #expect(policy.peer(for: .appleAutomation) == wallet && policy.peer(for: .owner) == wallet)
     #expect(!service.requirement.contains("*") && service.requirement.contains("identifier \"fixture.service\""))
     #expect(throws: NativeIPCFailure.untrustedPeer) { try NativeSignedIdentity(teamIdentifier: "AAAAAAAAAA", signingIdentifier: "*") }
     #expect(throws: NativeIPCFailure.untrustedPeer) { try NativeSignedIdentity(teamIdentifier: "AAAAAAAAAA", signingIdentifier: "x\" or true") }
-    #expect(throws: NativeIPCFailure.untrustedPeer) { try NativeDeploymentPolicy(service: service, bridge: bridge, wallet: wallet, integrationMachService: "same", ownerMachService: "same") }
+    #expect(throws: NativeIPCFailure.untrustedPeer) { try NativeDeploymentPolicy(service: service, wallet: wallet, ownerMachService: "same", appleIntegrationMachService: "same") }
+    #expect(throws: NativeIPCFailure.untrustedPeer) { try NativeDeploymentPolicy(service: service, wallet: service, ownerMachService: "fixture.owner", appleIntegrationMachService: "fixture.apple") }
 }

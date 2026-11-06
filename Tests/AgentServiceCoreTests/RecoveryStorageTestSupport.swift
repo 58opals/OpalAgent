@@ -52,7 +52,7 @@ private struct RecoveryStorageConsent: OwnerConsentProvider {
 func recoveryStorageOwner(continuity: ContinuityCoordinator, effects: RecoveryStorageEffects)
     -> (OwnerControlService, OwnerConnectionContext) {
     let owner = SignedPeerIdentity(teamIdentifier: "synthetic-recovery", signingIdentifier: "owner")
-    let policy = AuthorityPolicy(bridge: .init(teamIdentifier: "synthetic-recovery", signingIdentifier: "bridge"),
+    let policy = AuthorityPolicy(appleIntegration: .init(teamIdentifier: "synthetic-recovery", signingIdentifier: "bridge"),
         owner: owner, accountIDs: ["account"], capabilities: ["read", "receive", "sync", "prepare", "submit", "cancel"],
         ownerAuthenticationAge: 30)
     let service = OwnerControlService(continuity: continuity, policy: policy,

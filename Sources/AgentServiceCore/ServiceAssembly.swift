@@ -184,8 +184,7 @@ actor ServiceAssembly {
             guard let store else { throw ServiceProblem(.unavailable) }
             if !store.permitsNewWallet { _ = try await requireRuntime() }
             guard phase == .starting else { throw ServiceProblem(.unavailable) }
-            var channels: [NativeChannel] = [.owner, .integration]
-            if policy.appleIntegration != nil { channels.append(.appleAutomation) }
+            let channels: [NativeChannel] = [.owner, .appleAutomation]
             for channel in channels {
                 try Task.checkCancellation()
                 let endpoint = try endpointFactory(channel, ServiceEndpointHandlers(channel: channel, assembly: self))
@@ -306,13 +305,12 @@ actor ServiceAssembly {
     fileprivate func connect(connectionID: String, channel: NativeChannel,
                              peer: PeerEvidence) throws -> ServiceConnection {
         try requireRunning()
-        let identity: SignedPeerIdentity?
+        let identity: SignedPeerIdentity
         switch channel {
         case .owner: identity = policy.owner
-        case .integration: identity = policy.bridge
         case .appleAutomation: identity = policy.appleIntegration
         }
-        guard !connectionID.isEmpty, peer.signatureValidated, let identity,
+        guard !connectionID.isEmpty, peer.signatureValidated,
               peer.identity == identity else { throw ServiceProblem(.unavailable) }
         if let existing = connections.values.first(where: { $0.handle.connectionID == connectionID }) {
             if existing.handle.isActive {
@@ -338,7 +336,7 @@ actor ServiceAssembly {
         guard channel != .owner, current.session == nil else { throw ServiceProblem(.unavailable) }
         let session = try runtime.authority.authenticate(connectionID: connection.connectionID,
             peer: current.peer, credential: credential, now: clock.read().wall)
-        guard session.peerProfile == (channel == .integration ? .mcp : .appleAutomation) else {
+        guard session.peerProfile == .appleAutomation else {
             throw ServiceProblem(.unavailable)
         }
         current.session = session; connections[connection.token] = current

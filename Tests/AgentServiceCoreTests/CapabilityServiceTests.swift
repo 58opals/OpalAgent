@@ -649,16 +649,37 @@ private actor AppleCapabilityRequests: AgentAutomationRequestStore {
     let store = AppleCapabilityRequests(), host = try AppleCapabilityHost(f)
     let adapter = AgentAutomationAdapter(access: host, requests: store)
     let retained = try await adapter.newRequest(.createReceiveRequest(f.account))
-    guard case .receive(let initial) = try await adapter.execute(handleID: retained.handleID, effect: .createReceiveRequest) else {
-        throw CapabilityFailure.invalidResponse
+    await f.effects.refreshGate.close()
+    let initial: ReceiveOperation
+    do {
+        guard case .receive(let pending) = try await adapter.execute(handleID: retained.handleID, effect: .createReceiveRequest) else {
+            throw CapabilityFailure.invalidResponse
+        }
+        initial = pending
+        #expect(pending.state == .pending && pending.allocation == nil)
+        let stored = try await store.load(handleID: retained.handleID, binding: host.binding)
+        #expect(stored.operation == pending.identity && stored.requestKey == retained.requestKey)
+        try await capabilityEventually { f.effects.counts[4] == 1 }
+        #expect(f.effects.counts == [0, 0, 0, 0, 1, 0])
+        #expect(try f.continuity.inspect { $0.allocations.isEmpty })
+        await f.effects.refreshGate.open()
+    } catch {
+        await f.effects.refreshGate.open()
+        await f.receives.shutdown()
+        throw error
     }
     try await f.waitAccount(initial.identity.selector.operationID, .allocated)
     let beforeReplay = f.effects.counts
+    let beforeState = try f.continuity.inspect { $0 }
+    let row = try #require(beforeState.requests.first { $0.id == initial.identity.selector.operationID })
+    let allocation = try #require(try accountOperationSnapshot(row, in: beforeState).allocation)
     guard case .receive(let replay) = try await adapter.execute(handleID: retained.handleID, effect: .createReceiveRequest) else {
         throw CapabilityFailure.invalidResponse
     }
     #expect(replay.identity == initial.identity && replay.identity.requestKey == retained.requestKey)
-    #expect(replay.state == .allocated && replay.allocation?.index == 0)
+    #expect(replay.state == .allocated && replay.allocation?.index == 0 && replay.allocation?.address == allocation.address)
+    #expect(replay.identity.selector.account == f.account && allocation.network == "mainnet")
+    #expect(try await adapter.execute(handleID: retained.handleID, effect: .createReceiveRequest) == .receive(replay))
     #expect(f.effects.counts == beforeReplay && beforeReplay[4] == 1 && beforeReplay[5] == 1)
     await #expect(throws: AgentAutomationFailure.scopeDenied) { try await adapter.resume(handleID: retained.handleID) }
     await #expect(throws: AgentAutomationFailure.scopeDenied) { try await adapter.retainedRequests() }
@@ -666,7 +687,22 @@ private actor AppleCapabilityRequests: AgentAutomationRequestStore {
     let state = try f.continuity.inspect { $0 }
     #expect(count == 1 && state.requests.count == 1)
     #expect(state.allocations.first?.issuedIndices == [0] && state.allocations.first?.issuedHighWater == 0)
+    #expect(state.requests == beforeState.requests && state.allocations == beforeState.allocations)
     #expect(f.effects.counts == beforeReplay)
+
+    let deliberateNew = try await adapter.newRequest(.createReceiveRequest(f.account))
+    #expect(deliberateNew.handleID != retained.handleID && deliberateNew.requestKey != retained.requestKey)
+    #expect(deliberateNew.operation == nil && f.effects.counts == beforeReplay)
+    let next = try await adapter.execute(handleID: deliberateNew.handleID, effect: .createReceiveRequest)
+    try await f.waitAccount(next.identity.selector.operationID, .allocated)
+    guard case .receive(let nextAllocated) = try await adapter.execute(handleID: deliberateNew.handleID, effect: .createReceiveRequest) else {
+        throw CapabilityFailure.invalidResponse
+    }
+    #expect(nextAllocated.identity.requestKey == deliberateNew.requestKey && nextAllocated.identity != initial.identity)
+    #expect(nextAllocated.allocation?.index == 1 && nextAllocated.allocation?.address != allocation.address)
+    let finalState = try f.continuity.inspect { $0 }
+    #expect(finalState.requests.count == 2 && finalState.allocations.first?.issuedIndices == [0, 1])
+    #expect(finalState.allocations.first?.issuedHighWater == 1 && f.effects.counts == [0, 0, 0, 0, 2, 2])
 }
 
 @Test func appleAdapterCurrentAuthenticationTracksRotationRevocationAndOrigin() async throws {

@@ -113,18 +113,19 @@ public struct SynchronizeAgentAccountIntent: AppIntent {
 }
 
 public struct CreateAgentReceiveRequestIntent: AppIntent {
-    public static let title: LocalizedStringResource = "Create Agent Receive Request"
-    public static let description = IntentDescription("Execute or replay this retained receive request. A published allocation is immutable and cannot be reclaimed by cancellation.")
+    public static let title: LocalizedStringResource = "Allocate Agent Receive Address"
+    public static let description = IntentDescription("Use a retained receive request to allocate an address. Replay keeps the original allocation. Use New Agent Request for a separate receive.")
     public static let supportedModes: IntentModes = .background
     public static let allowedExecutionTargets: IntentExecutionTargets = .main
     public static let authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
     @Parameter(title: "Retained Agent Request") public var request: AgentRequestHandleEntity
     @AppDependency(default: AgentAutomationDependency()) private var dependency
-    public static var parameterSummary: some ParameterSummary { Summary("Create Agent Receive Request using \(\.$request)") }
+    public static var parameterSummary: some ParameterSummary { Summary("Allocate a receive address using \(\.$request)") }
     public init() {}
-    public func perform() async throws -> some IntentResult & ReturnsValue<AgentOperationSnapshot> {
-        let value = try await AgentAutomationAdapter(dependency: dependency).execute(handleID: request.id, effect: .createReceiveRequest)
-        return .result(value: try AgentOperationSnapshot(handleID: request.id, operation: value))
+    public func perform() async throws -> some IntentResult & ReturnsValue<AgentOperationSnapshot> & ProvidesDialog {
+        let operation = try await AgentAutomationAdapter(dependency: dependency).execute(handleID: request.id, effect: .createReceiveRequest)
+        return .result(value: try AgentOperationSnapshot(handleID: request.id, operation: operation),
+                       dialog: IntentDialog(operation.retainedStatusSummary))
     }
 }
 

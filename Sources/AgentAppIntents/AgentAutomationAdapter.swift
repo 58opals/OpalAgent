@@ -87,6 +87,7 @@ public struct AgentAutomationAdapter: Sendable {
     public func resume(handleID: String) async throws -> OperationProjection {
         let session = try await begin(required: .read)
         let retained = try await load(handleID, binding: session.binding)
+        try await finish(session.binding)
         guard case .getOperation(let value) = try await session.client.call(.getOperation(.request(
             account: retained.payload.account, effect: retained.payload.effect, key: retained.requestKey))) else {
             throw AgentAutomationFailure.invalidResponse
@@ -127,7 +128,8 @@ public struct AgentAutomationAdapter: Sendable {
         let request = try AgentAutomationReviewRequest(owner: retained.owner, operation: operation.selector)
         try await finish(session.binding)
         let result = try await navigator.openReview(request)
-        guard result.routeAccepted, result.request == request else { throw AgentAutomationFailure.invalidResponse }
+        guard result.request == request else { throw AgentAutomationFailure.invalidResponse }
+        guard result.routeAccepted else { throw AgentAutomationFailure.unavailable }
         try await finish(session.binding)
         return result
     }

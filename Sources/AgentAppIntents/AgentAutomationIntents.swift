@@ -161,18 +161,77 @@ public struct SubmitAgentPaymentIntent: AppIntent {
 }
 
 public struct ResumeAgentRequestIntent: AppIntent {
-    public static let title: LocalizedStringResource = "Resume Agent Request"
-    public static let description = IntentDescription("Inspect the same retained key after a lost response. This reads current service state without executing or retrying the request.")
+    public static let title: LocalizedStringResource = "Check Agent Request Status"
+    public static let description = IntentDescription("Read the current status of the same retained request, including after a lost response.")
     public static let supportedModes: IntentModes = .background
     public static let allowedExecutionTargets: IntentExecutionTargets = .main
     public static let authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
     @Parameter(title: "Retained Agent Request") public var request: AgentRequestHandleEntity
     @AppDependency(default: AgentAutomationDependency()) private var dependency
-    public static var parameterSummary: some ParameterSummary { Summary("Resume \(\.$request)") }
+    public static var parameterSummary: some ParameterSummary { Summary("Check status of \(\.$request)") }
     public init() {}
-    public func perform() async throws -> some IntentResult & ReturnsValue<AgentOperationSnapshot> {
-        let value = try await AgentAutomationAdapter(dependency: dependency).resume(handleID: request.id)
-        return .result(value: try AgentOperationSnapshot(handleID: request.id, operation: value))
+    public func perform() async throws -> some IntentResult & ReturnsValue<AgentOperationSnapshot> & ProvidesDialog {
+        let operation: OperationProjection
+        do {
+            operation = try await AgentAutomationAdapter(dependency: dependency).resume(handleID: request.id)
+        } catch ClientFailure.unavailable {
+            throw RetainedOperationIntentFailure.statusUnavailable
+        } catch let problem as ServiceProblem where problem.code == .unavailable {
+            throw RetainedOperationIntentFailure.statusUnavailable
+        }
+        return .result(value: try AgentOperationSnapshot(handleID: request.id, operation: operation),
+                       dialog: IntentDialog(operation.retainedStatusSummary))
+    }
+}
+
+extension OperationProjection {
+    /// Describe only the validated service result. A status check never starts another operation.
+    var retainedStatusSummary: LocalizedStringResource {
+        switch self {
+        case .synchronization(let value):
+            switch value.state {
+            case .pending: "The retained synchronization is pending."
+            case .completed: "The retained synchronization completed."
+            case .closed: "The retained synchronization is closed."
+            }
+        case .receive(let value):
+            switch value.state {
+            case .pending: "The retained receive request is pending."
+            case .allocated: "The receive request has an allocated address."
+            case .closed: "The retained receive request is closed."
+            }
+        case .payment(let value):
+            switch value.state {
+            case .preparing: "Payment preparation is in progress."
+            case .prepared: "The payment is prepared."
+            case .pendingApproval: "The payment needs owner approval in Wallet."
+            case .ready: "The service marks the payment ready for submission."
+            case .submitting: "Payment submission is in progress."
+            case .uncertain: "The payment’s submission outcome is unknown."
+            case .accepted: "The service recorded acceptance of the payment submission."
+            case .recoveryRequired: "The retained payment requires owner recovery in Wallet."
+            case .closed:
+                switch value.terminalReason {
+                case .cancelled: "The retained payment was cancelled."
+                case .expired: "The retained payment expired."
+                case .failedUnsubmitted: "The service closed the payment without submitting it."
+                case .reconciledAccepted: "The service closed the payment based on evidence of acceptance."
+                case .reconciledConflict: "The service closed the payment based on evidence of a conflict."
+                default: "The retained payment is closed."
+                }
+            }
+        }
+    }
+}
+
+private enum RetainedOperationIntentFailure: Error, CustomLocalizedStringResourceConvertible {
+    case statusUnavailable, reviewUnavailable
+
+    var localizedStringResource: LocalizedStringResource {
+        switch self {
+        case .statusUnavailable: "The retained operation’s status is unavailable. Its outcome is unknown."
+        case .reviewUnavailable: "Wallet could not open review for the retained payment."
+        }
     }
 }
 
@@ -203,8 +262,12 @@ public struct OpenAgentPaymentReviewIntent: AppIntent {
     public static var parameterSummary: some ParameterSummary { Summary("Open owner review for \(\.$payment)") }
     public init() {}
     public func perform() async throws -> some IntentResult & ReturnsValue<AgentReviewRouteReceipt> {
-        let value = try await AgentAutomationAdapter(dependency: dependency).openReview(handleID: payment.id)
-        return .result(value: AgentReviewRouteReceipt(handleID: payment.id, acknowledgment: value))
+        do {
+            let value = try await AgentAutomationAdapter(dependency: dependency).openReview(handleID: payment.id)
+            return .result(value: AgentReviewRouteReceipt(handleID: payment.id, acknowledgment: value))
+        } catch AgentAutomationFailure.unavailable {
+            throw RetainedOperationIntentFailure.reviewUnavailable
+        }
     }
 }
 

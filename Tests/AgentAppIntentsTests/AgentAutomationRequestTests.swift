@@ -44,9 +44,11 @@ private actor RequestStore: AgentAutomationRequestStore {
     private var rows: [String: RetainedAgentAutomationRequest] = [:]
     private var failCreate = false
     private var failEnrichment = false
+    private var onNextLoad: (@Sendable () async -> Void)?
     private(set) var enrichments = 0
     func failNextCreate() { failCreate = true }
     func failNextEnrichment() { failEnrichment = true }
+    func beforeNextLoadReturns(_ action: @escaping @Sendable () async -> Void) { onNextLoad = action }
     func create(binding: AgentAutomationBinding, payload: AgentAutomationRequestPayload) async throws -> RetainedAgentAutomationRequest {
         if failCreate { failCreate = false; throw AgentAutomationFailure.requestUnavailable }
         let suffix = String(next, radix: 16)
@@ -58,7 +60,11 @@ private actor RequestStore: AgentAutomationRequestStore {
         rows[handle] = value; return value
     }
     func load(handleID: String, binding: AgentAutomationBinding) async throws -> RetainedAgentAutomationRequest {
-        guard let value = rows[handleID] else { throw AgentAutomationFailure.requestUnavailable }; return value
+        guard let value = rows[handleID] else { throw AgentAutomationFailure.requestUnavailable }
+        let action = onNextLoad
+        onNextLoad = nil
+        await action?()
+        return value
     }
     func recordOperation(handleID: String, binding: AgentAutomationBinding, identity: OperationIdentity) async throws -> RetainedAgentAutomationRequest {
         if failEnrichment { failEnrichment = false; throw AgentAutomationFailure.localRetentionUnavailable }
@@ -170,14 +176,16 @@ private actor RequestTransport: CapabilityTransport {
 private actor RequestNavigator: AgentAutomationReviewNavigator {
     private(set) var requests: [AgentAutomationReviewRequest] = []
     var mismatch = false
+    var available = true
     func setMismatch() { mismatch = true }
+    func setUnavailable() { available = false }
     func openReview(_ request: AgentAutomationReviewRequest) async throws -> AgentAutomationReviewAcknowledgment {
         requests.append(request)
         if mismatch {
             let foreign = try OperationSelector(account: request.operation.account, operationID: "other-operation")
             return .init(request: try .init(owner: request.owner, operation: foreign), routeAccepted: true)
         }
-        return .init(request: request, routeAccepted: true)
+        return .init(request: request, routeAccepted: available)
     }
 }
 
@@ -212,11 +220,26 @@ private actor RequestNavigator: AgentAutomationReviewNavigator {
     #expect(await transport.calls.count == 1)
     let old = try await store.load(handleID: retained.handleID, binding: requestBinding())
     #expect(old.operation == nil && old.requestKey == retained.requestKey)
+    await access.change(try requestBinding(scopes: [.read]))
     let result = try await adapter.resume(handleID: retained.handleID)
     #expect(result.identity.requestKey == retained.requestKey)
+    #expect(try await adapter.resume(handleID: retained.handleID) == result)
     let calls = await transport.calls
-    #expect(calls.count == 2 && calls[1] == .getOperation(.request(account: requestAccount, effect: .preparePayment, key: retained.requestKey)))
+    let lookup = CapabilityCall.getOperation(.request(account: requestAccount, effect: .preparePayment, key: retained.requestKey))
+    #expect(Array(calls.dropFirst()) == [lookup, lookup])
     #expect(await store.count == 1)
+}
+
+@Test func revokedAccessAfterLoadingTheRetainedHandleStopsStatusBeforeTheServiceCall() async throws {
+    let transport = RequestTransport()
+    let store = RequestStore()
+    let access = RequestAccess(transport, binding: try requestBinding(scopes: [.read]))
+    let adapter = AgentAutomationAdapter(access: access, requests: store)
+    let retained = try await adapter.newRequest(.preparePayment(paymentDraft()))
+    await store.beforeNextLoadReturns { await access.revoke() }
+    await #expect(throws: AgentAutomationFailure.staleContext) { try await adapter.resume(handleID: retained.handleID) }
+    #expect(await transport.calls.isEmpty)
+    #expect(await store.enrichments == 0)
 }
 
 @Test func enrichmentLossReplaysOriginalTypedPayloadUnderCommandScopeWithoutRead() async throws {
@@ -272,6 +295,9 @@ private func eachInitialCommandUsesOnlyItsOwnScopeAndTerminalSyncDoesNotBecomeAR
     await #expect(throws: AgentAutomationFailure.invalidResponse) { try await adapter.submit(handleID: submission.handleID) }
     let result = try await adapter.submit(handleID: submission.handleID)
     #expect(result.state == .uncertain && result.identity.requestKey == submission.requestKey)
+    let uncertainSummary = String(localized: OperationProjection.payment(result).retainedStatusSummary)
+    #expect(uncertainSummary.contains("outcome is unknown"))
+    #expect(!uncertainSummary.contains("failed"))
     let calls = await transport.calls
     #expect(calls.map(\.method) == [.preparePayment, .cancelOperation, .preparePayment, .submitPayment, .submitPayment])
 }
@@ -308,6 +334,8 @@ private func persistentHandleOwnerSeparatesRotationFromReplacementAndRecovery(_ 
     #expect(result.routeAccepted && result.request.operation == operation.identity.selector)
     #expect(result.request.owner == retained.owner)
     #expect(await transport.calls.count == 1)
+    await navigator.setUnavailable()
+    await #expect(throws: AgentAutomationFailure.unavailable) { try await adapter.openReview(handleID: retained.handleID) }
     await navigator.setMismatch()
     await #expect(throws: AgentAutomationFailure.invalidResponse) { try await adapter.openReview(handleID: retained.handleID) }
     #expect(await transport.calls.count == 1)

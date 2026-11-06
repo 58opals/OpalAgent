@@ -32,7 +32,9 @@ private final class CapabilityEffects: PaymentExecutionBoundary, AccountChainBou
     let refreshGate = CapabilityLatch()
     private let lock = NSLock()
     private var counters = [0, 0, 0, 0, 0, 0]
+    private var observations = 0
     var counts: [Int] { lock.withLock { counters } }
+    var observationCount: Int { lock.withLock { observations } }
     func prepare(_ request: PaymentPreparationInput) async throws -> PaymentPreview {
         lock.withLock { counters[0] += 1 }
         await preparation.wait()
@@ -60,7 +62,8 @@ private final class CapabilityEffects: PaymentExecutionBoundary, AccountChainBou
         await disposal.wait()
     }
     func observe(_ payment: PaymentRecord) async throws -> PaymentObservation {
-        PaymentObservation(source: "synthetic-provider", view: "view", chainTip: "tip", observedAt: 1_000, complete: true, fresh: true)
+        lock.withLock { observations += 1 }
+        return PaymentObservation(source: "synthetic-provider", view: "view", chainTip: "tip", observedAt: 1_000, complete: true, fresh: true)
     }
     func refresh(accountID: String, network: String) async throws -> AccountSyncRecord {
         lock.withLock { counters[4] += 1 }
@@ -586,6 +589,59 @@ private actor AppleCapabilityRequests: AgentAutomationRequestStore {
               binding.accountIDs.contains(value.payload.account.accountID) else { throw AgentAutomationFailure.requestUnavailable }
         return value
     }
+}
+
+@Test func appleRetainedUncertainPaymentInspectionPreservesLiabilityAndEffects() async throws {
+    let f = try CapabilityFixture.make(scopes: [.read, .prepare, .submit], approvalRequired: false)
+    defer { f.close() }
+    let store = AppleCapabilityRequests(), host = try AppleCapabilityHost(f)
+    let adapter = AgentAutomationAdapter(access: host, requests: store)
+    let draft = try AgentAutomationPaymentDraft(account: f.account,
+        destinationAddress: "1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu", amountSatoshis: 1_000)
+    let retained = try await adapter.newRequest(.preparePayment(draft))
+
+    // The service acts, but the local handle never receives the produced operation selector.
+    let request = try PreparePaymentRequest(account: draft.account, requestKey: retained.requestKey,
+        destinationAddress: draft.destinationAddress, amountSatoshis: draft.amountSatoshis)
+    guard case .preparePayment(let prepared) = try await f.call(.preparePayment(request)) else {
+        throw CapabilityFailure.invalidResponse
+    }
+    try await f.waitPayment(prepared.identity.selector.operationID)
+    _ = try await f.call(.submitPayment(prepared.identity.selector))
+    try await f.waitPayment(prepared.identity.selector.operationID, .uncertain)
+    let lostReply = try await store.load(handleID: retained.handleID, binding: host.binding)
+    #expect(lostReply.operation == nil && lostReply.requestKey == retained.requestKey)
+
+    let before = try f.continuity.inspect { $0 }
+    let payment = try #require(before.payments.first)
+    let admission = try #require(payment.attempts.first)
+    #expect(!payment.canonicalBytes.isEmpty && !payment.transactionDigest.isEmpty && payment.liabilityUnresolved)
+    #expect(payment.evidence.contains { $0.source == "synthetic-relay" && $0.valid })
+    #expect(before.gates.contains { $0.liabilityIDs.contains(prepared.identity.selector.operationID) })
+    let beforeEffects = f.effects.counts
+    #expect(beforeEffects == [1, 1, 1, 0, 0, 0] && f.effects.observationCount == 0)
+
+    // Keep the real originating grant; only observational lookup is invoked in this phase.
+    var first: PaymentOperation?
+    for _ in 0..<3 {
+        guard case .payment(let observed) = try await adapter.resume(handleID: retained.handleID) else {
+            throw CapabilityFailure.invalidResponse
+        }
+        #expect(observed.identity == prepared.identity && observed.identity.requestKey == retained.requestKey)
+        #expect(observed.state == .uncertain && observed.liabilityUnresolved && observed.accountRestriction == .held)
+        #expect(observed.transactionID == String(repeating: "b", count: 64) && observed.ordinaryAdmissions == 1)
+        #expect(observed.latestAttempt?.attemptID == admission.id && observed.latestAttempt?.route == .ordinary)
+        if let first { #expect(observed == first) } else { first = observed }
+    }
+    let recovered = try await store.load(handleID: retained.handleID, binding: host.binding)
+    let retainedCount = await store.count
+    #expect(recovered.operation == prepared.identity && recovered.payload == retained.payload)
+    #expect(recovered.requestKey == retained.requestKey && retainedCount == 1)
+    let after = try f.continuity.inspect { $0 }
+    #expect(after.requests == before.requests && after.payments == before.payments)
+    #expect(after.gates == before.gates && after.custody == before.custody)
+    #expect(after.allocations == before.allocations && after.publicSnapshots == before.publicSnapshots)
+    #expect(f.effects.counts == beforeEffects && f.effects.observationCount == 0)
 }
 
 @Test func appleAdapterCommandOnlyReceiveReplaysWithoutReadScope() async throws {

@@ -1,5 +1,7 @@
 # Runtime and deployment requirements
 
+The minimum deployment target is macOS 27.2.
+
 `AgentService` is the package's service executable. Its current startup reports unavailable and exits without registering a service, opening live Keychain or wallet storage, or constructing a live wallet runtime. The package supplies no installer, LaunchAgent property list, provisioning profile, production entitlement file or qualified production deployment provider. Source composition and synthetic tests do not establish an installed service or production custody.
 
 ## Artifact boundary

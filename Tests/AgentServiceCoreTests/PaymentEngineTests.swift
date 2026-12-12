@@ -48,12 +48,13 @@ private final class PaymentBoundaryFixture: PaymentExecutionBoundary, @unchecked
     private var delayObservation = false
     private var observations = 0
     private var inputOverride: String?
-    private var preflightFailure: PaymentFailure?
+    private var preflightFailure: (any Error)?
     private var preflights = 0
     private var preparations = 0
     private var disposals = 0
     private var signatures = 0
     private var admissionFailure: PaymentFailure?
+    private var handoffFailure: (error: any Error, insideAdmission: Bool)?
     init(_ clock: PaymentTestClock) { self.clock = clock }
     var sentPayments: [SignedPayment] { lock.withLock { sent } }
     func setOutcome(_ value: PaymentTransportResult) { lock.withLock { outcome = value } }
@@ -66,6 +67,10 @@ private final class PaymentBoundaryFixture: PaymentExecutionBoundary, @unchecked
     func delayNextObservation() { lock.withLock { delayObservation = true } }
     func setAdmissionFailure(_ value: PaymentFailure?) { lock.withLock { admissionFailure = value } }
     func setPreflightFailure(_ value: PaymentFailure?) { lock.withLock { preflightFailure = value } }
+    func failPreflight(with error: any Error) { lock.withLock { preflightFailure = error } }
+    func failHandoff(with error: any Error, insideAdmission: Bool) {
+        lock.withLock { handoffFailure = (error, insideAdmission) }
+    }
     func setInput(_ value: String?) { lock.withLock { inputOverride = value } }
     func prepare(_ request: PaymentPreparationInput) async throws -> PaymentPreview {
         await preparationLatch.wait()
@@ -92,7 +97,10 @@ private final class PaymentBoundaryFixture: PaymentExecutionBoundary, @unchecked
     }
     func handoff(_ payment: SignedPayment, admission: @escaping PaymentAdmission) async throws -> PaymentTransportInvocation {
         await handoffLatch.wait()
+        let failure = lock.withLock { handoffFailure }
+        if let failure, !failure.insideAdmission { throw failure.error }
         return try admission {
+            if let failure { throw failure.error }
             lock.withLock { sent.append(payment) }
             return PaymentTransportInvocation(id: UUID().uuidString, result: {
                 await self.resultLatch.wait()
@@ -282,6 +290,81 @@ private func paymentFixture(approvalRequired: Bool = false,
     await #expect(throws: PaymentFailure.unavailable) {
         try await f.engine.get(operationID: id, session: f.session, connectionID: "connection", peer: f.peer)
     }
+}
+
+private enum PaymentExpiryStage: String, CaseIterable, Sendable { case preparation, submission, approval }
+
+@Test(arguments: PaymentExpiryStage.allCases)
+private func expiredUnsubmittedPaymentReleasesItsReservationAndGate(_ stage: PaymentExpiryStage) async throws {
+    let f = try paymentFixture(approvalRequired: stage == .approval)
+    defer { try? FileManager.default.removeItem(at: f.directory) }
+    var request = f.request()
+    request.expiresAt = f.clock.read().wall + 1
+    if stage == .preparation { await f.boundary.preparationLatch.close() }
+    do {
+        let prepared = try await f.engine.prepare(request, session: f.session, connectionID: "connection", peer: f.peer)
+        let id = prepared.payment.id
+        if stage == .preparation {
+            try await waitBoundary { await f.boundary.preparationLatch.hasSuspendedWaiter }
+        } else {
+            try await f.wait(id, disposition: .prepared)
+        }
+        if stage == .approval {
+            let pending = try await f.engine.submit(operationID: id, session: f.session, connectionID: "connection", peer: f.peer)
+            try #require(pending.payment.disposition == .pendingApproval)
+        }
+        f.clock.advance(1)
+        switch stage {
+        case .preparation: await f.boundary.preparationLatch.open()
+        case .submission: _ = try await f.engine.submit(operationID: id, session: f.session, connectionID: "connection", peer: f.peer)
+        case .approval: _ = try await f.engine.approve(operationID: id, owner: f.owner)
+        }
+        try await f.wait(id, disposition: .closed)
+        try await waitBoundary { (try? f.continuity.inspect { $0.gates.isEmpty }) == true }
+        let retained = try #require(f.state().payments.first { $0.id == id })
+        #expect(retained.terminalReason == "expired" && retained.attempts.isEmpty)
+        #expect(f.boundary.disposalCount == 1 && f.boundary.sentPayments.isEmpty)
+    } catch {
+        await f.boundary.preparationLatch.open()
+        await f.engine.shutdown()
+        throw error
+    }
+    await f.engine.shutdown()
+}
+
+private enum PrivatePaymentErrorStage: String, CaseIterable, Sendable { case preflight, beforeHandoff, duringHandoff }
+
+private struct PrivatePaymentBoundaryError: Error, CustomStringConvertible {
+    let description = "synthetic private payment adapter detail"
+}
+
+@Test(arguments: PrivatePaymentErrorStage.allCases)
+private func paymentJournalOmitsPrivateBoundaryErrorDescriptions(_ stage: PrivatePaymentErrorStage) async throws {
+    let f = try paymentFixture()
+    defer { try? FileManager.default.removeItem(at: f.directory) }
+    let error = PrivatePaymentBoundaryError()
+    switch stage {
+    case .preflight: f.boundary.failPreflight(with: error)
+    case .beforeHandoff, .duringHandoff: f.boundary.failHandoff(with: error, insideAdmission: stage == .duringHandoff)
+    }
+    let id = try await f.prepare()
+    _ = try await f.engine.submit(operationID: id, session: f.session, connectionID: "connection", peer: f.peer)
+    try await waitBoundary { (try? f.continuity.inspect { $0.payments.first?.blocker }) != nil }
+    let payment = try #require(f.state().payments.first { $0.id == id })
+    #expect(payment.blocker == "unavailable")
+    #expect(f.boundary.sentPayments.isEmpty)
+    let privateBytes = Data(error.description.utf8)
+    #expect(payment.evidence.allSatisfy { !$0.source.contains(error.description) && $0.contents.range(of: privateBytes) == nil })
+    switch stage {
+    case .preflight: #expect(payment.disposition == .ready && payment.attempts.isEmpty)
+    case .beforeHandoff:
+        #expect(payment.disposition == .closed && payment.terminalReason == "failedUnsubmitted" && !payment.liabilityUnresolved)
+        #expect(payment.evidence.contains { $0.source == "liveFirstAdmissionRefusal" && $0.valid })
+    case .duringHandoff:
+        #expect(payment.disposition == .uncertain && payment.liabilityUnresolved)
+        #expect(payment.evidence.contains { $0.valid })
+    }
+    await f.engine.shutdown()
 }
 
 @Test func retiredMCPContinuationRetainsLiabilityAndRequiresExplicitOwnerRelayAfterReopen() async throws {
@@ -572,6 +655,7 @@ private func positive(_ payment: PaymentRecord, clock: PaymentTestClock) -> Paym
     try await f.engine.reconcile(operationID: id)
     await f.boundary.observationLatch.open()
     try await old.value
+    #expect(f.boundary.disposalCount == 0)
     let invalidated = try #require(f.state().payments.first)
     #expect(invalidated.liabilityUnresolved && !invalidated.evidenceSupported)
     #expect(invalidated.closures.isEmpty)
@@ -591,6 +675,7 @@ private func positive(_ payment: PaymentRecord, clock: PaymentTestClock) -> Paym
     try await f.engine.reconcile(operationID: id)
     await f.boundary.observationLatch.open()
     try await lateA.value
+    #expect(f.boundary.disposalCount == 1)
     #expect(try f.state().gates.isEmpty)
     f.boundary.setObservation(PaymentObservation(source: "fixture", view: "A", chainTip: "same",
         observedAt: f.clock.read().wall, complete: true, fresh: true))
@@ -608,6 +693,7 @@ private func positive(_ payment: PaymentRecord, clock: PaymentTestClock) -> Paym
     let reset = try f.continuity.recover(ownerAuthorized: true, recoveryID: "payment-observation-reset")
     await f.boundary.observationLatch.open()
     try await oldGeneration.value
+    #expect(f.boundary.disposalCount == 1)
     let recovered = try f.state()
     #expect(recovered.authorization.generation == reset.authorization.generation)
     #expect(recovered.mode == .restricted)

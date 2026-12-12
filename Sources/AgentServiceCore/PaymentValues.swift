@@ -149,7 +149,7 @@ func paymentPreviewContextDigest(_ payment: PaymentRecord, state: CanonicalState
     return paymentDigest(encoded)
 }
 
-enum PaymentFailure: Error, Equatable, Sendable {
+enum PaymentFailure: String, Error, Equatable, Sendable {
     case invalidRequest, unavailable, accountRestricted, invalidTransition, staleContext
     case approvalNeeded, leaseExpired, relayNotEligible, transportBusy, keyUnavailable
     case networkUnavailable, recoveryRequired, conflictingRequest, noHandoff

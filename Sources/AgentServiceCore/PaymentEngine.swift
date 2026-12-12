@@ -142,7 +142,7 @@ actor PaymentEngine {
         try requireRunning()
         let access = PaymentAccess(session: session, connectionID: connectionID, peer: peer)
         let now = clock.read().wall
-        let snapshot = try command("payment.submit") { state in
+        let (snapshot, expired) = try command("payment.submit") { state -> (PaymentSnapshot, Bool) in
             _ = try Self.visible(operationID, access: access, state: state, policy: authorityPolicy,
                                  capability: "submit", now: now)
             let index = try Self.index(operationID, state)
@@ -150,16 +150,20 @@ actor PaymentEngine {
                 if state.payments[index].preview.map({ now >= $0.leaseDeadline }) == true ||
                     state.payments[index].request?.expiresAt.map({ now >= $0 }) == true {
                     Self.closeUnsubmitted(operationID, reason: "expired", state: &state)
-                    return Self.snapshot(state.payments[index], state: state)
+                    return (Self.snapshot(state.payments[index], state: state), true)
                 }
                 try Self.originAuthority(state.payments[index], state: state, policy: authorityPolicy, now: now)
                 try Self.livePreview(state.payments[index], now: now)
                 state.payments[index].disposition = state.paymentPolicy.approvalRequired ? .pendingApproval : .ready
             }
-            return Self.snapshot(state.payments[index], state: state)
+            return (Self.snapshot(state.payments[index], state: state), false)
         }
-        if [.ready, .uncertain].contains(snapshot.payment.disposition), snapshot.payment.closures.isEmpty,
-           snapshot.payment.ordinaryAdmissions < 3 { scheduleRelay(operationID) }
+        if expired {
+            track { await self.disposeAndRelease(operationID) }
+        } else if [.ready, .uncertain].contains(snapshot.payment.disposition), snapshot.payment.closures.isEmpty,
+                  snapshot.payment.ordinaryAdmissions < 3 {
+            scheduleRelay(operationID)
+        }
         return snapshot
     }
 
@@ -167,7 +171,7 @@ actor PaymentEngine {
                  expectedPreviewContextDigest: Data? = nil) throws -> PaymentSnapshot {
         try requireRunning()
         let now = clock.read().wall
-        let snapshot = try command("payment.approve") { state in
+        let (snapshot, expired) = try command("payment.approve") { state -> (PaymentSnapshot, Bool) in
             try Self.authority(state, policy: authorityPolicy).requireOwner(owner: owner, now: now)
             let index = try Self.index(operationID, state)
             let payment = state.payments[index]
@@ -178,14 +182,14 @@ actor PaymentEngine {
             if !payment.disposition.isUnsubmitted,
                state.approvals.contains(where: { $0.paymentID == operationID && !$0.ownerRelay && $0.active &&
                     $0.generation == state.authorization.generation && $0.policyRevision == state.paymentPolicy.revision }) {
-                return Self.snapshot(payment, state: state)
+                return (Self.snapshot(payment, state: state), false)
             }
             guard [.pendingApproval, .ready].contains(payment.disposition), let preview = payment.preview else {
                 throw PaymentFailure.invalidTransition
             }
             if now >= preview.leaseDeadline || payment.request?.expiresAt.map({ now >= $0 }) == true {
                 Self.closeUnsubmitted(operationID, reason: "expired", state: &state)
-                return Self.snapshot(state.payments[index], state: state)
+                return (Self.snapshot(state.payments[index], state: state), true)
             }
             try Self.originAuthority(payment, state: state, policy: authorityPolicy, now: now)
             try Self.livePreview(payment, now: now)
@@ -199,9 +203,10 @@ actor PaymentEngine {
                     policyRevision: state.paymentPolicy.revision))
             }
             state.payments[index].disposition = .ready
-            return Self.snapshot(state.payments[index], state: state)
+            return (Self.snapshot(state.payments[index], state: state), false)
         }
-        if snapshot.payment.disposition == .ready { scheduleRelay(operationID) }
+        if expired { track { await self.disposeAndRelease(operationID) } }
+        else if snapshot.payment.disposition == .ready { scheduleRelay(operationID) }
         return snapshot
     }
 
@@ -335,18 +340,25 @@ actor PaymentEngine {
             }
             throw error
         }
-        let decisive = Self.accepts(observation, payment: captured.payment) || Self.conflicts(observation, payment: captured.payment)
-        // Retain a late factual observation without starting disposal after admission closes.
-        var releasable = !stopping
-        if decisive, releasable {
-            do { try await boundary.dispose(operationID: operationID) } catch { releasable = false }
+        func isCurrent(_ state: CanonicalState, payment: PaymentRecord) -> Bool {
+            state.authorization.generation == captured.generation &&
+                payment.observationSequence == captured.payment.observationSequence &&
+                payment.evidenceRevision == captured.payment.evidenceRevision
         }
-        let canRelease = releasable
+        let decisive = Self.accepts(observation, payment: captured.payment) || Self.conflicts(observation, payment: captured.payment)
+        // Only a current, decisive observation can start reservation disposal.
+        let canRelease: Bool
+        if decisive, !stopping, try continuity.inspect({ state in
+            isCurrent(state, payment: state.payments[try Self.index(operationID, state)])
+        }) {
+            do {
+                try await boundary.dispose(operationID: operationID)
+                canRelease = true
+            } catch { canRelease = false }
+        } else { canRelease = false }
         try command("payment.observe", enabled: false) { state in
             let index = try Self.index(operationID, state)
-            guard state.authorization.generation == captured.generation,
-                  state.payments[index].observationSequence == captured.payment.observationSequence,
-                  state.payments[index].evidenceRevision == captured.payment.evidenceRevision else {
+            guard isCurrent(state, payment: state.payments[index]) else {
                 state.payments[index].evidence.append(EvidenceRecord(id: UUID().uuidString,
                     source: observation.source, chainTip: observation.chainTip, observedAt: observation.observedAt,
                     contents: try paymentEncoding(observation), valid: false, observation: observation,
@@ -445,14 +457,14 @@ actor PaymentEngine {
                 accountID: request.accountID, network: request.network, destinationScript: request.destinationScript,
                 amount: request.amount, feeRate: request.feeRate, expiresAt: request.expiresAt))
             let now = clock.read().wall
-            try command("payment.prepared") { state in
+            let expired = try command("payment.prepared") { state in
                 let index = try Self.index(id, state)
                 guard state.payments[index].disposition == .preparing else { throw PaymentFailure.invalidTransition }
                 try Self.selectionGate(state.payments[index], state: state)
                 try Self.originAuthority(state.payments[index], state: state, policy: authorityPolicy, now: now, capability: "prepare")
                 if request.expiresAt.map({ now >= $0 }) == true {
                     Self.closeUnsubmitted(id, reason: "expired", state: &state)
-                    return
+                    return true
                 }
                 guard preview.operationID == id, preview.accountID == request.accountID, preview.network == request.network,
                       preview.destinationScript == request.destinationScript, preview.amount == request.amount,
@@ -464,14 +476,16 @@ actor PaymentEngine {
                 state.payments[index].change = preview.change
                 state.payments[index].disposition = .prepared
                 state.payments[index].blocker = nil
+                return false
             }
+            if expired { await disposeAndRelease(id) }
         } catch {
             guard !stopping else { return }
             let transient = error as? PaymentFailure == .networkUnavailable || error as? PaymentFailure == .keyUnavailable
             try? command("payment.failure") { state in
                 let index = try Self.index(id, state)
                 if state.payments[index].disposition == .preparing {
-                    if transient { state.payments[index].blocker = String(describing: error) }
+                    if transient { state.payments[index].blocker = Self.retainedFailureCode(error) }
                     else { Self.closeUnsubmitted(id, reason: "failedUnsubmitted", state: &state) }
                 }
             }
@@ -637,6 +651,7 @@ actor PaymentEngine {
             }
             // A live synchronous middleware refusal before its actual closure is affirmative
             // no-handoff evidence only for the first ever admission. A crash cannot supply it.
+            let failureCode = Self.retainedFailureCode(error)
             if !witness.wasEntered || error as? PaymentFailure == .noHandoff {
                 try? command("payment.noHandoff", enabled: false) { state in
                     let index = try Self.index(id, state)
@@ -648,7 +663,7 @@ actor PaymentEngine {
                         let proofID = UUID().uuidString
                         state.payments[index].evidence.append(EvidenceRecord(id: proofID,
                             source: "liveFirstAdmissionRefusal", chainTip: "local", observedAt: clock.read().wall,
-                            contents: try paymentEncoding([attemptID, String(describing: error), "noHandoffOrQueuedRelay"]),
+                            contents: try paymentEncoding([attemptID, failureCode, "noHandoffOrQueuedRelay"]),
                             valid: true, revision: state.payments[index].evidenceRevision))
                         state.payments[index].closures.append(ClosureRecord(id: UUID().uuidString,
                             reason: "failedUnsubmitted", evidenceIDs: [proofID]))
@@ -658,7 +673,7 @@ actor PaymentEngine {
                 }
                 await disposeAndRelease(id)
             } else {
-                try? recordTransport(.unknown(source: String(describing: error)), operationID: id,
+                try? recordTransport(.unknown(source: failureCode), operationID: id,
                                      attemptID: attemptID, evidenceRevision: nil)
             }
             activeAttemptID = nil
@@ -734,8 +749,12 @@ actor PaymentEngine {
 
     private func recordBlocker(_ id: String, error: any Error) {
         try? command("payment.blocker", enabled: false) { state in
-            state.payments[try Self.index(id, state)].blocker = String(describing: error)
+            state.payments[try Self.index(id, state)].blocker = Self.retainedFailureCode(error)
         }
+    }
+
+    private static func retainedFailureCode(_ error: any Error) -> String {
+        ((error as? PaymentFailure) ?? .unavailable).rawValue
     }
 
     private func disposeAndRelease(_ id: String) async {

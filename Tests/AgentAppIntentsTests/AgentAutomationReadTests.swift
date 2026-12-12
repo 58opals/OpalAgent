@@ -219,6 +219,37 @@ private func lockOrRevocationAfterSuspensionPreventsFinancialDisclosure(_ invali
     }
 }
 
+private enum CancelledRead: String, CaseIterable, Sendable { case inspection, balance }
+
+@Test(arguments: CancelledRead.allCases)
+private func cancellationDuringFinalUnlockCheckPreventsFinancialDisclosure(_ read: CancelledRead) async throws {
+    let transport = ReadTransport(holdBalance: true)
+    let access = try ReadAccess(transport: transport)
+    let reader = AgentAutomationReader(access: access)
+    let account = try #require(try await reader.accounts().first)
+    let operation = Task {
+        switch read {
+        case .inspection: _ = try await reader.inspect(accountID: account.id)
+        case .balance: _ = try await AgentAutomationAdapter(access: access).balance(accountID: account.id)
+        }
+    }
+    do {
+        try await transport.waitUntilHeld()
+        await access.holdNextUnlockCheck()
+        await transport.release()
+        try await access.waitUntilUnlockCheckHeld()
+        operation.cancel()
+        await access.releaseUnlockCheck()
+        await #expect(throws: CancellationError.self) { try await operation.value }
+    } catch {
+        operation.cancel()
+        await transport.release()
+        await access.releaseUnlockCheck()
+        _ = await operation.result
+        throw error
+    }
+}
+
 @Test func lockedQueryFailsBeforeCredentialSessionAndEmptySnapshotQueryDisclosesNothing() async throws {
     let transport = ReadTransport(); let access = try ReadAccess(transport: transport)
     await access.lock()

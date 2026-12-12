@@ -212,6 +212,7 @@ public struct AgentAutomationAdapter: Sendable {
     }
 
     private func begin(required scope: IntegrationScope? = nil) async throws -> AgentAutomationSession {
+        try Task.checkCancellation()
         guard await access.isKnownUnlocked() else { throw AgentAutomationFailure.locked }
         let session = try await access.openSession()
         if let scope { try require(scope, session.binding) }
@@ -221,6 +222,7 @@ public struct AgentAutomationAdapter: Sendable {
         try Task.checkCancellation()
         guard await access.isKnownUnlocked() else { throw AgentAutomationFailure.locked }
         try await access.validate(binding: binding)
+        try Task.checkCancellation()
     }
     private func require(_ scope: IntegrationScope, _ binding: AgentAutomationBinding) throws {
         guard binding.scopes.contains(scope) else { throw AgentAutomationFailure.scopeDenied }
@@ -258,6 +260,7 @@ public struct AgentAutomationAdapter: Sendable {
         try await finish(binding)
         let enriched: RetainedAgentAutomationRequest
         do { enriched = try await requests.recordOperation(handleID: retained.handleID, binding: binding, identity: operation.identity) }
+        catch let cancellation as CancellationError { throw cancellation }
         catch { throw AgentAutomationFailure.localRetentionUnavailable }
         guard enriched.handleID == retained.handleID, enriched.owner == retained.owner, enriched.payload == retained.payload,
               enriched.requestKey == retained.requestKey, enriched.operation == operation.identity else { throw AgentAutomationFailure.invalidResponse }

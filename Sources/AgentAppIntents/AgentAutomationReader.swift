@@ -49,6 +49,7 @@ public struct AgentAutomationReader: Sendable {
     }
 
     private func begin() async throws -> AgentAutomationSession {
+        try Task.checkCancellation()
         guard await access.isKnownUnlocked() else { throw AgentAutomationFailure.locked }
         let session = try await access.openSession()
         guard session.binding.scopes.contains(.read) else { throw AgentAutomationFailure.scopeDenied }
@@ -59,6 +60,7 @@ public struct AgentAutomationReader: Sendable {
         try Task.checkCancellation()
         guard await access.isKnownUnlocked() else { throw AgentAutomationFailure.locked }
         try await access.validate(binding: binding)
+        try Task.checkCancellation()
     }
     private func accountReferences(_ session: AgentAutomationSession) async throws -> [(entity: AgentAccountEntity, scope: AccountScope)] {
         let request = WalletPageRequest(wallet: session.binding.wallet, page: try PageRequest(limit: 40))

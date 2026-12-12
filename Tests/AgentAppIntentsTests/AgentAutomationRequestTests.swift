@@ -43,11 +43,11 @@ private actor RequestStore: AgentAutomationRequestStore {
     private var next: UInt64 = 1
     private var rows: [String: RetainedAgentAutomationRequest] = [:]
     private var failCreate = false
-    private var failEnrichment = false
+    private var enrichmentFailure: (any Error)?
     private var onNextLoad: (@Sendable () async -> Void)?
     private(set) var enrichments = 0
     func failNextCreate() { failCreate = true }
-    func failNextEnrichment() { failEnrichment = true }
+    func failNextEnrichment(with error: any Error) { enrichmentFailure = error }
     func beforeNextLoadReturns(_ action: @escaping @Sendable () async -> Void) { onNextLoad = action }
     func create(binding: AgentAutomationBinding, payload: AgentAutomationRequestPayload) async throws -> RetainedAgentAutomationRequest {
         if failCreate { failCreate = false; throw AgentAutomationFailure.requestUnavailable }
@@ -67,7 +67,7 @@ private actor RequestStore: AgentAutomationRequestStore {
         return value
     }
     func recordOperation(handleID: String, binding: AgentAutomationBinding, identity: OperationIdentity) async throws -> RetainedAgentAutomationRequest {
-        if failEnrichment { failEnrichment = false; throw AgentAutomationFailure.localRetentionUnavailable }
+        if let enrichmentFailure { self.enrichmentFailure = nil; throw enrichmentFailure }
         guard let old = rows[handleID], old.operation.map({ $0 == identity }) ?? true else { throw AgentAutomationFailure.invalidReference }
         let value = try RetainedAgentAutomationRequest(handleID: old.handleID, owner: old.owner, payload: old.payload,
             requestKey: old.requestKey, operation: identity)
@@ -242,18 +242,32 @@ private actor RequestNavigator: AgentAutomationReviewNavigator {
     #expect(await store.enrichments == 0)
 }
 
-@Test func enrichmentLossReplaysOriginalTypedPayloadUnderCommandScopeWithoutRead() async throws {
+private enum EnrichmentFailure: String, CaseIterable, Sendable { case unavailable, cancelled }
+
+@Test(arguments: EnrichmentFailure.allCases)
+private func enrichmentLossReplaysOriginalTypedPayloadUnderCommandScopeWithoutRead(_ failure: EnrichmentFailure) async throws {
     let transport = RequestTransport(); let store = RequestStore()
     let binding = try requestBinding(scopes: [.prepare]); let access = RequestAccess(transport, binding: binding)
     let adapter = AgentAutomationAdapter(access: access, requests: store)
     let retained = try await adapter.newRequest(.preparePayment(paymentDraft()))
-    await store.failNextEnrichment()
-    await #expect(throws: AgentAutomationFailure.localRetentionUnavailable) { try await adapter.execute(handleID: retained.handleID, effect: .preparePayment) }
+    switch failure {
+    case .unavailable:
+        await store.failNextEnrichment(with: AgentAutomationFailure.requestUnavailable)
+        await #expect(throws: AgentAutomationFailure.localRetentionUnavailable) {
+            try await adapter.execute(handleID: retained.handleID, effect: .preparePayment)
+        }
+    case .cancelled:
+        await store.failNextEnrichment(with: CancellationError())
+        await #expect(throws: CancellationError.self) {
+            try await adapter.execute(handleID: retained.handleID, effect: .preparePayment)
+        }
+    }
     let result = try await adapter.execute(handleID: retained.handleID, effect: .preparePayment)
     let row = try await store.load(handleID: retained.handleID, binding: binding)
     #expect(row.payload == retained.payload && row.requestKey == retained.requestKey && row.operation == result.identity)
     let calls = await transport.calls
-    #expect(calls.count == 2 && calls[0] == calls[1] && calls.allSatisfy { $0.method == .preparePayment })
+    try #require(calls.count == 2)
+    #expect(calls[0] == calls[1] && calls.allSatisfy { $0.method == .preparePayment })
     if case .preparePayment(let request) = calls[0] {
         #expect(request.destinationAddress == "original-caller-spelling" && request.amountSatoshis == 191)
         #expect(request.feeRateSatoshisPerByte == 2 && request.expiresAt == 12_345)

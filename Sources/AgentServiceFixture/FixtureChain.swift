@@ -2,7 +2,7 @@
 import CryptoKit
 import Darwin
 import Foundation
-import OpalBaseCore
+import OpalBase
 @testable import AgentServiceCore
 
 /// Synthetic raw public-chain inputs only. No operation state or engine outcome is mocked.

@@ -3,7 +3,7 @@ import AgentNativeIPC
 import AgentValues
 import CryptoKit
 import Foundation
-import OpalBaseCore
+import OpalBase
 import Security
 import Testing
 @testable import AgentServiceCore

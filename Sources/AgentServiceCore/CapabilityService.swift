@@ -1,6 +1,6 @@
 import AgentValues
 import Foundation
-import OpalBaseCore
+import OpalBase
 
 /// Constructed by a trusted connection adapter after peer validation and authentication.
 /// None of these authority facts are decoded from a capability request.

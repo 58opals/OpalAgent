@@ -14,7 +14,7 @@ flowchart TD
     Service --> Core[AgentServiceCore]
     Core --> Values
     Core --> IPC
-    Core --> BCH[OpalBaseCore]
+    Core --> BCH[OpalBase]
     Core --> SQL[System SQLite]
     Fixture[AgentServiceFixture: Debug only] --> Core
     Fixture --> IPC

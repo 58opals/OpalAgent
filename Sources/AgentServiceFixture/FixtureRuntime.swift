@@ -5,7 +5,7 @@ import AgentNativeIPC
 import CryptoKit
 import Darwin
 import Foundation
-import OpalBaseCore
+import OpalBase
 @testable import AgentServiceCore
 
 enum FixtureFailure: Error, Equatable { case invalidArguments, fixtureUnavailable }

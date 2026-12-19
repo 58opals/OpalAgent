@@ -1,5 +1,5 @@
 import Foundation
-import OpalBaseCore
+import OpalBase
 
 /// The fixed mnemonic-only recovery profile. No persistent Base storage or network is opened.
 struct BaseSeedAccountProvider: SeedAccountProvider {

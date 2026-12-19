@@ -1,12 +1,12 @@
 {
-  "originHash" : "1d2f1a9095efd68405d59671995d059efe12bc8593f7378ff7a1b6173d8c8400",
+  "originHash" : "f87916f583fc923110fdf0ec49b87a213d9f6f8e17e284824253c551ebaab8fe",
   "pins" : [
     {
       "identity" : "opalbase",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/58opals/OpalBase.git",
       "state" : {
-        "revision" : "d8c54ea046ac414cc77c8d2e7f4fe7384d117ea6"
+        "revision" : "1c1f90807110cca32afc6caebbdf218f750c3b67"
       }
     },
     {
@@ -23,14 +23,6 @@
       "location" : "https://github.com/58opals/OpalDiagnostics.git",
       "state" : {
         "revision" : "393325d11591bf87c65288f7755337491b4b41b1"
-      }
-    },
-    {
-      "identity" : "opalfusion",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/58opals/OpalFusion.git",
-      "state" : {
-        "revision" : "bd95c8814166620a940eea066a04b5ca3c3de89c"
       }
     },
     {

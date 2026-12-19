@@ -25,9 +25,9 @@ Requires macOS 27.2 or later, Xcode 27 and Swift tools 6.4 in Swift 6 language m
 | `StoreLockProbe` | Development-only competing-process lock probe; excluded from distribution. |
 | `AgentServiceFixture` | Debug-only disposable native-service composition; excluded from distribution and unavailable in Release. |
 
-`AgentServiceCore` has no public library product. It uses public `OpalBaseCore` and system SQLite through `CSQLite`. The public client and Apple adapters cannot import the private engine through a package product. `AgentAppIntents` depends only on client/value contracts and Apple frameworks.
+`AgentServiceCore` has no public library product. It uses public `OpalBase` and system SQLite through `CSQLite`. The public client and Apple adapters cannot import the private engine through a package product. `AgentAppIntents` depends only on client/value contracts and Apple frameworks.
 
-[Package.swift](Package.swift) declares exact public OpalBase and OpalDiagnostics revisions; [Package.resolved](Package.resolved) records the full graph. The five resolved first-party packages remain OpalBase, OpalCrypto, OpalDiagnostics, OpalFusion and SwiftFulcrum.
+[Package.swift](Package.swift) declares exact public OpalBase and OpalDiagnostics revisions; [Package.resolved](Package.resolved) records the full graph. The four resolved first-party packages are OpalBase, OpalCrypto, OpalDiagnostics and SwiftFulcrum.
 
 ## Build and test
 

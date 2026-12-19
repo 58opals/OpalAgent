@@ -1,7 +1,7 @@
 import AgentClient
 import AgentValues
 import Foundation
-import OpalBaseCore
+import OpalBase
 import Testing
 @testable import AgentServiceFixture
 @testable import AgentServiceCore

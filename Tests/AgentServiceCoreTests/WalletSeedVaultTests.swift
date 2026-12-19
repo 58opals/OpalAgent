@@ -1,6 +1,6 @@
 import CryptoKit
 import Foundation
-import OpalBaseCore
+import OpalBase
 import Testing
 @testable import AgentServiceCore
 

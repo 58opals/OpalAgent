@@ -1,6 +1,6 @@
 import CryptoKit
 import Foundation
-import OpalBaseCore
+import OpalBase
 
 /// Provenance for a coherent public-chain view. The provider owns completeness and
 /// canonical-chain selection; this adapter does not implement an SPV/header-chain client.

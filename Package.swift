@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "OpalAgent",
-    platforms: [.macOS("27.2")],
+    platforms: [.macOS("27.3")],
     products: [
         .library(name: "AgentValues", targets: ["AgentValues"]),
         .library(name: "AgentClient", targets: ["AgentClient"]),
@@ -13,8 +13,8 @@ let package = Package(
         .executable(name: "AgentServiceFixture", targets: ["AgentServiceFixture"])
     ],
     dependencies: [
-        .package(url: "https://github.com/58opals/OpalBase.git", revision: "1c1f90807110cca32afc6caebbdf218f750c3b67"),
-        .package(url: "https://github.com/58opals/OpalDiagnostics.git", revision: "393325d11591bf87c65288f7755337491b4b41b1")
+        .package(url: "https://github.com/58opals/OpalBase.git", revision: "b1ea4c41c431c0a7dbafd588d91cc42e7e6fe5e4"),
+        .package(url: "https://github.com/58opals/OpalDiagnostics.git", revision: "4b7fd12e2e1b7c7f4a558b87158015acb341103e")
     ],
     targets: [
         .target(name: "AgentValues"),

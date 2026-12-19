@@ -14,7 +14,7 @@ Explicit owner-authorized new-wallet composition can add and verify one wrapping
 
 ## Package
 
-Requires macOS 27.2 or later, Xcode 27 and Swift tools 6.4 in Swift 6 language mode. Selecting a newer SDK does not itself change the deployment minimum. See [Toolchain selection and updates](Documentation/Toolchains.md).
+Requires macOS 27.3 or later, Xcode 27 and Swift tools 6.4 in Swift 6 language mode. Selecting a newer SDK does not itself change the deployment minimum. See [Toolchain selection and updates](Documentation/Toolchains.md).
 
 | Product | Purpose |
 | --- | --- |

@@ -1,6 +1,6 @@
 # Toolchain selection and updates
 
-The supported contract is the Xcode 27 family, Swift tools 6.4, Swift 6 language mode and a minimum deployment target of macOS 27.2. Keep those requirements separate from the exact compiler and SDK used by a particular build. A Swift 6.4.2 compiler can build a tools-6.4 package; selecting a later SDK does not raise the package's macOS 27.2 deployment minimum. The package manifest remains the source of its language and minimum-platform requirements.
+The supported contract is the Xcode 27 family, Swift tools 6.4, Swift 6 language mode and a minimum deployment target of macOS 27.3. Keep those requirements separate from the exact compiler and SDK used by a particular build. A Swift 6.4.2 compiler can build a tools-6.4 package; selecting a later SDK does not raise the package's macOS 27.3 deployment minimum. The package manifest remains the source of its language and minimum-platform requirements.
 
 ## Capture the build inputs
 

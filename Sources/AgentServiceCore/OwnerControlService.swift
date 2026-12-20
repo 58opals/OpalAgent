@@ -415,11 +415,7 @@ struct OwnerControlService: Sendable {
         try requireAccount(selector.account, state: state)
         guard let payment = state.payments.first(where: { $0.id == selector.operationID &&
             $0.accountID == selector.account.accountID && $0.network == selector.account.wallet.network.rawValue }) else { throw ServiceProblem(.unavailable) }
-        let held = state.gates.contains { $0.accountID == payment.accountID && (!$0.liabilityIDs.isEmpty || !$0.restrictions.isEmpty) }
-        return PaymentSnapshot(payment: payment, accountRestricted: held, blocker: payment.blocker,
-            liabilityContextDigest: accountLiabilityContextDigest(accountID: payment.accountID, state: state),
-            walletID: state.authorization.walletID, currentWalletGeneration: state.authorization.generation,
-            currentPolicyRevision: state.paymentPolicy.revision, previewContextDigest: paymentPreviewContextDigest(payment, state: state))
+        return PaymentSnapshot(payment: payment, state: state)
     }
     private func requireSelector(_ selector: OperationSelector) throws {
         try continuity.inspect { try requireAccount(selector.account, state: $0) }

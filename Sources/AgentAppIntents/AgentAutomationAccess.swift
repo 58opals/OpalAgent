@@ -29,9 +29,7 @@ public struct AgentAutomationBinding: Codable, Sendable, Equatable {
     }
 
     public init(from decoder: any Decoder) throws {
-        let fields = try decoder.container(keyedBy: AutomationFieldKey.self)
-        let allowed = Set(CodingKeys.allCases.map(\.rawValue))
-        guard fields.allKeys.allSatisfy({ allowed.contains($0.stringValue) }) else { throw AgentAutomationFailure.invalidReference }
+        try automationRejectUnknown(decoder, Set(CodingKeys.allCases.map(\.rawValue)))
         let values = try decoder.container(keyedBy: CodingKeys.self)
         try self.init(wallet: values.decode(WalletScope.self, forKey: .wallet),
                       integrationID: values.decode(String.self, forKey: .integrationID),
@@ -63,6 +61,30 @@ public protocol AgentAutomationAccess: Sendable {
     /// Then check current binding and known-unlocked host facts together in host-owned serialization.
     /// This is the final disclosure guard; do not suspend after reading those local facts.
     func validate(binding: AgentAutomationBinding) async throws
+}
+
+extension AgentAutomationAccess {
+    func beginSession(required scope: IntegrationScope? = nil) async throws -> AgentAutomationSession {
+        try Task.checkCancellation()
+        guard await isKnownUnlocked() else { throw AgentAutomationFailure.locked }
+        let session = try await openSession()
+        if let scope { try session.binding.requireScope(scope) }
+        try await checkDisclosure(session.binding)
+        return session
+    }
+
+    func checkDisclosure(_ binding: AgentAutomationBinding) async throws {
+        try Task.checkCancellation()
+        guard await isKnownUnlocked() else { throw AgentAutomationFailure.locked }
+        try await validate(binding: binding)
+        try Task.checkCancellation()
+    }
+}
+
+extension AgentAutomationBinding {
+    func requireScope(_ scope: IntegrationScope) throws {
+        guard scopes.contains(scope) else { throw AgentAutomationFailure.scopeDenied }
+    }
 }
 
 public struct UnavailableAgentAutomationAccess: AgentAutomationAccess {
@@ -104,11 +126,4 @@ func automationIdentifier(_ value: String) -> Bool {
     !value.isEmpty && value.utf8.count <= 2048 && !value.unicodeScalars.contains {
         CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0)
     }
-}
-
-private struct AutomationFieldKey: CodingKey {
-    let stringValue: String
-    init?(stringValue: String) { self.stringValue = stringValue }
-    let intValue: Int? = nil
-    init?(intValue: Int) { return nil }
 }

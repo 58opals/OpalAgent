@@ -1,5 +1,6 @@
 // AgentAccountEntity.swift
 
+import AgentValues
 import AppIntents
 import Foundation
 
@@ -11,6 +12,9 @@ public struct AgentAccountEntity: AppEntity, Sendable, Hashable {
     @Property(title: "Network") public var network: String
 
     init(id: String, network: String) { self.id = id; self.network = network }
+    init(binding: AgentAutomationBinding, scope: AccountScope) throws {
+        self.init(id: try automationAccountID(binding: binding, account: scope), network: scope.wallet.network.rawValue)
+    }
     public var displayRepresentation: DisplayRepresentation {
         DisplayRepresentation(title: "Agent Account", subtitle: "\(network) · \(String(id.suffix(8)))")
     }

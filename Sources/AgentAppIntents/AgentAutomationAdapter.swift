@@ -20,16 +20,12 @@ public struct AgentAutomationAdapter: Sendable {
 
     /// Local persistence only. This never calls the capability service.
     public func newRequest(_ payload: AgentAutomationRequestPayload) async throws -> RetainedAgentAutomationRequest {
-        let session = try await begin()
+        let session = try await access.beginSession()
         try check(account: payload.account, binding: session.binding)
-        let value = try await requests.create(binding: session.binding, payload: payload)
-        try check(value, binding: session.binding)
-        guard value.payload == payload, value.operation == nil else { throw AgentAutomationFailure.invalidResponse }
-        try await finish(session.binding)
-        return value
+        return try await retainNew(payload, binding: session.binding)
     }
     public func newRequest(accountID: String, effect: EffectKind) async throws -> RetainedAgentAutomationRequest {
-        let session = try await begin()
+        let session = try await access.beginSession()
         let account = try account(accountID, binding: session.binding)
         let payload: AgentAutomationRequestPayload
         switch effect {
@@ -37,28 +33,20 @@ public struct AgentAutomationAdapter: Sendable {
         case .createReceiveRequest: payload = .createReceiveRequest(account)
         case .preparePayment: throw AgentAutomationFailure.invalidReference
         }
-        let value = try await requests.create(binding: session.binding, payload: payload)
-        try check(value, binding: session.binding)
-        guard value.payload == payload, value.operation == nil else { throw AgentAutomationFailure.invalidResponse }
-        try await finish(session.binding)
-        return value
+        return try await retainNew(payload, binding: session.binding)
     }
     public func newPaymentRequest(accountID: String, destinationAddress: String, amountSatoshis: Int64,
                                   feeRateSatoshisPerByte: Int64 = 1, expiresAt: Int64? = nil) async throws -> RetainedAgentAutomationRequest {
-        let session = try await begin()
+        let session = try await access.beginSession()
         let draft = try AgentAutomationPaymentDraft(account: account(accountID, binding: session.binding),
             destinationAddress: destinationAddress, amountSatoshis: amountSatoshis,
             feeRateSatoshisPerByte: feeRateSatoshisPerByte, expiresAt: expiresAt)
-        let value = try await requests.create(binding: session.binding, payload: .preparePayment(draft))
-        try check(value, binding: session.binding)
-        guard value.payload == .preparePayment(draft), value.operation == nil else { throw AgentAutomationFailure.invalidResponse }
-        try await finish(session.binding)
-        return value
+        return try await retainNew(.preparePayment(draft), binding: session.binding)
     }
 
     /// Deliberately repeats the original command under its own command scope, with the original key and typed payload.
     public func execute(handleID: String, effect: EffectKind) async throws -> OperationProjection {
-        let session = try await begin()
+        let session = try await access.beginSession()
         let retained = try await load(handleID, binding: session.binding)
         guard retained.payload.effect == effect else { throw AgentAutomationFailure.invalidReference }
         let call: CapabilityCall
@@ -70,8 +58,8 @@ public struct AgentAutomationAdapter: Sendable {
                 destinationAddress: draft.destinationAddress, amountSatoshis: draft.amountSatoshis,
                 feeRateSatoshisPerByte: draft.feeRateSatoshisPerByte, expiresAt: draft.expiresAt))
         }
-        try require(call.method.requiredScope, session.binding)
-        try await finish(session.binding)
+        try session.binding.requireScope(call.method.requiredScope)
+        try await access.checkDisclosure(session.binding)
         let result = try await session.client.call(call)
         let operation: OperationProjection
         switch result {
@@ -85,9 +73,9 @@ public struct AgentAutomationAdapter: Sendable {
     }
     /// Observation only. A terminal synchronization result remains the original result, not a fresh synchronization.
     public func resume(handleID: String) async throws -> OperationProjection {
-        let session = try await begin(required: .read)
+        let session = try await access.beginSession(required: .read)
         let retained = try await load(handleID, binding: session.binding)
-        try await finish(session.binding)
+        try await access.checkDisclosure(session.binding)
         guard case .getOperation(let value) = try await session.client.call(.getOperation(.request(
             account: retained.payload.account, effect: retained.payload.effect, key: retained.requestKey))) else {
             throw AgentAutomationFailure.invalidResponse
@@ -96,12 +84,12 @@ public struct AgentAutomationAdapter: Sendable {
         return value
     }
     public func submit(handleID: String) async throws -> PaymentOperation {
-        let session = try await begin(required: .submit)
+        let session = try await access.beginSession(required: .submit)
         let retained = try await load(handleID, binding: session.binding)
         guard retained.payload.effect == .preparePayment, let operation = retained.operation else {
             throw AgentAutomationFailure.requestUnavailable
         }
-        try await finish(session.binding)
+        try await access.checkDisclosure(session.binding)
         guard case .submitPayment(let value) = try await session.client.call(.submitPayment(operation.selector)) else {
             throw AgentAutomationFailure.invalidResponse
         }
@@ -109,10 +97,10 @@ public struct AgentAutomationAdapter: Sendable {
         return value
     }
     public func cancel(handleID: String) async throws -> OperationProjection {
-        let session = try await begin(required: .cancel)
+        let session = try await access.beginSession(required: .cancel)
         let retained = try await load(handleID, binding: session.binding)
         guard let operation = retained.operation else { throw AgentAutomationFailure.requestUnavailable }
-        try await finish(session.binding)
+        try await access.checkDisclosure(session.binding)
         guard case .cancelOperation(let value) = try await session.client.call(.cancelOperation(operation.selector)) else {
             throw AgentAutomationFailure.invalidResponse
         }
@@ -121,22 +109,22 @@ public struct AgentAutomationAdapter: Sendable {
     }
     /// Navigates only to this integration's retained selector. It returns no owner observation, approval or reusable proof.
     public func openReview(handleID: String) async throws -> AgentAutomationReviewAcknowledgment {
-        let session = try await begin(required: .read)
+        let session = try await access.beginSession(required: .read)
         let retained = try await load(handleID, binding: session.binding)
         guard let operation = retained.operation else { throw AgentAutomationFailure.requestUnavailable }
         guard retained.payload.effect == .preparePayment else { throw AgentAutomationFailure.invalidReference }
         let request = try AgentAutomationReviewRequest(owner: retained.owner, operation: operation.selector)
-        try await finish(session.binding)
+        try await access.checkDisclosure(session.binding)
         let result = try await navigator.openReview(request)
         guard result.request == request else { throw AgentAutomationFailure.invalidResponse }
         guard result.routeAccepted else { throw AgentAutomationFailure.unavailable }
-        try await finish(session.binding)
+        try await access.checkDisclosure(session.binding)
         return result
     }
 
     /// Neutral local references only. No service operation lookup or financial projection is performed.
     public func retainedRequests(identifiers: [String]? = nil, effect: EffectKind? = nil) async throws -> [RetainedAgentAutomationRequest] {
-        let session = try await begin(required: .read)
+        let session = try await access.beginSession(required: .read)
         let values: [RetainedAgentAutomationRequest]
         if let identifiers {
             guard identifiers.count <= 40, Set(identifiers).count == identifiers.count,
@@ -152,80 +140,73 @@ public struct AgentAutomationAdapter: Sendable {
             guard values.count <= 40, Set(values.map(\.handleID)).count == values.count else { throw AgentAutomationFailure.invalidResponse }
             for value in values { try check(value, binding: session.binding) }
         }
-        try await finish(session.binding)
+        try await access.checkDisclosure(session.binding)
         return values.filter { effect == nil || $0.payload.effect == effect }
     }
 
     public func wallets(page: PageRequest) async throws -> CapabilityPage<WalletSummary> {
-        let session = try await begin(required: .read)
+        let session = try await access.beginSession(required: .read)
         guard case .listWallets(let value) = try await session.client.call(.listWallets(page)),
               value.items.allSatisfy({ $0.scope == session.binding.wallet }) else { throw AgentAutomationFailure.invalidResponse }
-        try await finish(session.binding); return value
+        try await access.checkDisclosure(session.binding); return value
     }
     public func accountPage(page: PageRequest) async throws -> AccountList {
-        let session = try await begin(required: .read)
+        let session = try await access.beginSession(required: .read)
+        let value = try await fetchAccountPage(page, session: session)
+        try await access.checkDisclosure(session.binding)
+        return value
+    }
+    public func accountDirectory(page: PageRequest) async throws -> AgentAccountDirectorySnapshot {
+        let session = try await access.beginSession(required: .read)
+        let value = try await fetchAccountPage(page, session: session)
+        let accounts = try value.page.items.map { item in
+            try AgentAccountEntity(binding: session.binding, scope: item.scope)
+        }
+        let result = AgentAccountDirectorySnapshot(accounts: accounts, nextCursor: value.page.nextCursor)
+        try await access.checkDisclosure(session.binding); return result
+    }
+    public func balance(accountID: String) async throws -> BalanceProjection {
+        let session = try await access.beginSession(required: .read)
+        guard case .getBalance(let value) = try await session.client.call(.getBalance(account(accountID, binding: session.binding))) else {
+            throw AgentAutomationFailure.invalidResponse
+        }
+        try await access.checkDisclosure(session.binding); return value
+    }
+    public func syncStatus(accountID: String) async throws -> SyncStatusProjection {
+        let session = try await access.beginSession(required: .read)
+        guard case .getSyncStatus(let value) = try await session.client.call(.getSyncStatus(account(accountID, binding: session.binding))) else {
+            throw AgentAutomationFailure.invalidResponse
+        }
+        try await access.checkDisclosure(session.binding); return value
+    }
+    public func transactions(accountID: String, page: PageRequest) async throws -> AccountPage<TransactionSummary> {
+        let session = try await access.beginSession(required: .read)
+        guard case .listTransactions(let value) = try await session.client.call(.listTransactions(.init(account: account(accountID, binding: session.binding), page: page))) else {
+            throw AgentAutomationFailure.invalidResponse
+        }
+        try await access.checkDisclosure(session.binding); return value
+    }
+    public func utxos(accountID: String, page: PageRequest) async throws -> AccountPage<UTXOSummary> {
+        let session = try await access.beginSession(required: .read)
+        guard case .listUTXOs(let value) = try await session.client.call(.listUTXOs(.init(account: account(accountID, binding: session.binding), page: page))) else {
+            throw AgentAutomationFailure.invalidResponse
+        }
+        try await access.checkDisclosure(session.binding); return value
+    }
+
+    private func retainNew(_ payload: AgentAutomationRequestPayload, binding: AgentAutomationBinding) async throws -> RetainedAgentAutomationRequest {
+        let value = try await requests.create(binding: binding, payload: payload)
+        try check(value, binding: binding)
+        guard value.payload == payload, value.operation == nil else { throw AgentAutomationFailure.invalidResponse }
+        try await access.checkDisclosure(binding)
+        return value
+    }
+    private func fetchAccountPage(_ page: PageRequest, session: AgentAutomationSession) async throws -> AccountList {
         guard case .listAccounts(let value) = try await session.client.call(.listAccounts(.init(wallet: session.binding.wallet, page: page))) else {
             throw AgentAutomationFailure.invalidResponse
         }
         for item in value.page.items { try check(account: item.scope, binding: session.binding) }
-        try await finish(session.binding); return value
-    }
-    public func accountDirectory(page: PageRequest) async throws -> AgentAccountDirectorySnapshot {
-        let session = try await begin(required: .read)
-        guard case .listAccounts(let value) = try await session.client.call(.listAccounts(.init(wallet: session.binding.wallet, page: page))) else {
-            throw AgentAutomationFailure.invalidResponse
-        }
-        let accounts = try value.page.items.map { item in
-            try check(account: item.scope, binding: session.binding)
-            return AgentAccountEntity(id: try automationAccountID(binding: session.binding, account: item.scope), network: item.scope.wallet.network.rawValue)
-        }
-        let result = AgentAccountDirectorySnapshot(accounts: accounts, nextCursor: value.page.nextCursor)
-        try await finish(session.binding); return result
-    }
-    public func balance(accountID: String) async throws -> BalanceProjection {
-        let session = try await begin(required: .read)
-        guard case .getBalance(let value) = try await session.client.call(.getBalance(account(accountID, binding: session.binding))) else {
-            throw AgentAutomationFailure.invalidResponse
-        }
-        try await finish(session.binding); return value
-    }
-    public func syncStatus(accountID: String) async throws -> SyncStatusProjection {
-        let session = try await begin(required: .read)
-        guard case .getSyncStatus(let value) = try await session.client.call(.getSyncStatus(account(accountID, binding: session.binding))) else {
-            throw AgentAutomationFailure.invalidResponse
-        }
-        try await finish(session.binding); return value
-    }
-    public func transactions(accountID: String, page: PageRequest) async throws -> AccountPage<TransactionSummary> {
-        let session = try await begin(required: .read)
-        guard case .listTransactions(let value) = try await session.client.call(.listTransactions(.init(account: account(accountID, binding: session.binding), page: page))) else {
-            throw AgentAutomationFailure.invalidResponse
-        }
-        try await finish(session.binding); return value
-    }
-    public func utxos(accountID: String, page: PageRequest) async throws -> AccountPage<UTXOSummary> {
-        let session = try await begin(required: .read)
-        guard case .listUTXOs(let value) = try await session.client.call(.listUTXOs(.init(account: account(accountID, binding: session.binding), page: page))) else {
-            throw AgentAutomationFailure.invalidResponse
-        }
-        try await finish(session.binding); return value
-    }
-
-    private func begin(required scope: IntegrationScope? = nil) async throws -> AgentAutomationSession {
-        try Task.checkCancellation()
-        guard await access.isKnownUnlocked() else { throw AgentAutomationFailure.locked }
-        let session = try await access.openSession()
-        if let scope { try require(scope, session.binding) }
-        try await finish(session.binding); return session
-    }
-    private func finish(_ binding: AgentAutomationBinding) async throws {
-        try Task.checkCancellation()
-        guard await access.isKnownUnlocked() else { throw AgentAutomationFailure.locked }
-        try await access.validate(binding: binding)
-        try Task.checkCancellation()
-    }
-    private func require(_ scope: IntegrationScope, _ binding: AgentAutomationBinding) throws {
-        guard binding.scopes.contains(scope) else { throw AgentAutomationFailure.scopeDenied }
+        return value
     }
     private func check(account: AccountScope, binding: AgentAutomationBinding) throws {
         guard account.wallet == binding.wallet, binding.accountIDs.contains(account.accountID) else { throw AgentAutomationFailure.invalidReference }
@@ -257,13 +238,13 @@ public struct AgentAutomationAdapter: Sendable {
                   payment.request.feeRateSatoshisPerByte == draft.feeRateSatoshisPerByte,
                   payment.request.expiresAt == draft.expiresAt else { throw AgentAutomationFailure.invalidResponse }
         }
-        try await finish(binding)
+        try await access.checkDisclosure(binding)
         let enriched: RetainedAgentAutomationRequest
         do { enriched = try await requests.recordOperation(handleID: retained.handleID, binding: binding, identity: operation.identity) }
         catch let cancellation as CancellationError { throw cancellation }
         catch { throw AgentAutomationFailure.localRetentionUnavailable }
         guard enriched.handleID == retained.handleID, enriched.owner == retained.owner, enriched.payload == retained.payload,
               enriched.requestKey == retained.requestKey, enriched.operation == operation.identity else { throw AgentAutomationFailure.invalidResponse }
-        try await finish(binding)
+        try await access.checkDisclosure(binding)
     }
 }

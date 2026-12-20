@@ -129,6 +129,16 @@ struct PaymentSnapshot: Codable, Equatable, Sendable {
     var previewContextDigest: Data = Data()
 }
 
+extension PaymentSnapshot {
+    init(payment: PaymentRecord, state: CanonicalState) {
+        self.init(payment: payment, accountRestricted: state.isAccountRestricted(payment.accountID), blocker: payment.blocker,
+            liabilityContextDigest: accountLiabilityContextDigest(accountID: payment.accountID, state: state),
+            walletID: state.authorization.walletID, currentWalletGeneration: state.authorization.generation,
+            currentPolicyRevision: state.paymentPolicy.revision,
+            previewContextDigest: paymentPreviewContextDigest(payment, state: state))
+    }
+}
+
 private struct PreviewReviewBinding: Codable {
     var walletID: String
     var generation: UInt64

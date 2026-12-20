@@ -137,6 +137,10 @@ struct CanonicalState: Codable, Equatable, Sendable {
     var paymentPolicy = PaymentPolicyRecord()
     var publicSnapshots: [AccountSyncRecord] = []
 
+    func isAccountRestricted(_ accountID: String) -> Bool {
+        gates.contains { $0.accountID == accountID && (!$0.liabilityIDs.isEmpty || !$0.restrictions.isEmpty) }
+    }
+
     mutating func invalidateUnsubmitted(grantID: String) {
         let affected = Set(payments.filter { $0.originGrantID == grantID && $0.disposition.isUnsubmitted }.map(\.id))
         for index in payments.indices where affected.contains(payments[index].id) {

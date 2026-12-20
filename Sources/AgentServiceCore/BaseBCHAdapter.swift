@@ -37,7 +37,7 @@ private struct BaseInputPayload: Codable, Equatable, Sendable {
         .init(value: value, lockingScript: script, previousTransactionHash: .init(naturalOrder: hash), previousTransactionOutputIndex: index)
     }
 }
-private struct BaseChangePayload: Codable, Equatable, Sendable {
+struct BaseChangePayload: Codable, Equatable, Sendable {
     var index: UInt32
     var amount: UInt64
     var script: Data

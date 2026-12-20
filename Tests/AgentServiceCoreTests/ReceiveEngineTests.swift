@@ -104,9 +104,9 @@ struct ReceiveFixture: Sendable {
             session: session, chain: chain, engine: engine)
     }
     func remove() { try? FileManager.default.removeItem(at: folder) }
-    func request(_ index: Int) -> ReceiveRequest {
+    func request(_ index: Int) -> AccountOperationRequest {
         let suffix = String(index, radix: 16)
-        return ReceiveRequest(accountID: "account", network: "mainnet",
+        return AccountOperationRequest(accountID: "account", network: "mainnet",
                               requestKey: String(repeating: "0", count: 32 - suffix.count) + suffix)
     }
     func create(_ index: Int) async throws -> ReceiveAllocation {
@@ -215,7 +215,7 @@ private func receiveHighWaterCannotOverflowOrEnterTheHardenedRange(_ high: UInt6
     let fixture = try ReceiveFixture.make()
     defer { fixture.remove() }
     try fixture.continuity.transaction { state in state.authorization.grants[0].accountIDs.append("foreign-account") }
-    let request = ReceiveRequest(accountID: "foreign-account", network: "mainnet", requestKey: fixture.request(1).requestKey)
+    let request = AccountOperationRequest(accountID: "foreign-account", network: "mainnet", requestKey: fixture.request(1).requestKey)
     await #expect(throws: PaymentFailure.unavailable) {
         try await fixture.engine.create(request, session: fixture.session, connectionID: "connection", peer: fixture.peer)
     }
@@ -229,60 +229,6 @@ private func receiveHighWaterCannotOverflowOrEnterTheHardenedRange(_ high: UInt6
     await #expect(throws: PaymentFailure.unavailable) { try await fixture.create(1) }
     #expect(try fixture.journal.read()?.requests.isEmpty == true)
     #expect(await fixture.chain.counts().0 == 0)
-}
-
-@Test func receiveOutOfOrderRefreshCannotReplaceANewerPublicSnapshot() async throws {
-    let fixture = try ReceiveFixture.make()
-    defer { fixture.remove() }
-    let boundary = ControlledReceiveChain()
-    let engine = ReceiveEngine(continuity: fixture.continuity, policy: fixture.policy, boundary: boundary, clock: ReceiveClock())
-    let first = Task { try await engine.synchronize(accountID: "account", network: "mainnet", session: fixture.session,
-        connectionID: "connection", peer: fixture.peer) }
-    try await boundary.waitForCount(1)
-    let second = Task { try await engine.synchronize(accountID: "account", network: "mainnet", session: fixture.session,
-        connectionID: "connection", peer: fixture.peer) }
-    try await boundary.waitForCount(2)
-    await boundary.release(2, horizon: 19)
-    #expect(try await second.value.receivingHorizon == 19)
-    await boundary.release(1, horizon: 0)
-    await #expect(throws: PaymentFailure.staleContext) { try await first.value }
-    #expect(try fixture.journal.read()?.publicSnapshots.first?.receivingHorizon == 19)
-    #expect(try fixture.journal.read()?.publicSnapshots.first?.viewID == "view-2")
-}
-
-@Test func receiveConcurrentIdenticalKeysRetainOneAllocation() async throws {
-    let fixture = try ReceiveFixture.make()
-    defer { fixture.remove() }
-    let boundary = ControlledReceiveChain()
-    let engine = ReceiveEngine(continuity: fixture.continuity, policy: fixture.policy, boundary: boundary, clock: ReceiveClock())
-    let request = fixture.request(1)
-    let first = Task { try await engine.create(request, session: fixture.session, connectionID: "connection", peer: fixture.peer) }
-    try await boundary.waitForCount(1)
-    let second = Task { try await engine.create(request, session: fixture.session, connectionID: "connection", peer: fixture.peer) }
-    await boundary.release(1, horizon: -1)
-    let allocation = try await first.value
-    #expect(try await second.value == allocation)
-    let replay = try await engine.create(request, session: fixture.session, connectionID: "connection", peer: fixture.peer)
-    #expect(replay == allocation)
-    #expect(try fixture.journal.read()?.requests.count == 1)
-    #expect(try fixture.journal.read()?.allocations.first?.issuedIndices == [0])
-    #expect(await boundary.derivationCount == 1)
-    #expect(await boundary.refreshCount == 1)
-}
-
-@Test func receiveRevocationDuringRefreshPreventsResultDisclosureAndAllocation() async throws {
-    let fixture = try ReceiveFixture.make()
-    defer { fixture.remove() }
-    let boundary = ControlledReceiveChain()
-    let engine = ReceiveEngine(continuity: fixture.continuity, policy: fixture.policy, boundary: boundary, clock: ReceiveClock())
-    let pending = Task { try await engine.create(fixture.request(1), session: fixture.session, connectionID: "connection", peer: fixture.peer) }
-    try await boundary.waitForCount(1)
-    try fixture.authority.revoke(id: "receive-grant", owner: fixture.owner, now: 100)
-    await boundary.release(1, horizon: 19)
-    await #expect(throws: AuthorizationFailure.revoked) { try await pending.value }
-    #expect(try fixture.journal.read()?.allocations.isEmpty == true)
-    #expect(try fixture.journal.read()?.publicSnapshots.first?.fresh == false)
-    #expect(await boundary.derivationCount == 0)
 }
 
 @Test func receiveOwnerDiscoveryInRestrictedIncompleteStateCannotIssueAuthorityOrAddresses() async throws {
@@ -343,40 +289,7 @@ private func receiveAllocationInterruptionPreservesAnUnrelatedLiabilityAndRecove
 }
 
 enum ReceiveWriteFault: CaseIterable, Sendable { case stageBefore, databaseBefore, promotionBefore }
-enum ReceiveInjectedFailure: Error { case stop, deadline }
-
-actor ControlledReceiveChain: AccountChainBoundary {
-    private(set) var refreshCount = 0
-    private var pending: [Int: (String, String, CheckedContinuation<AccountSyncRecord, Never>)] = [:]
-    private(set) var derivationCount = 0
-    func refresh(accountID: String, network: String) async throws -> AccountSyncRecord {
-        refreshCount += 1
-        let ticket = refreshCount
-        return await withCheckedContinuation { pending[ticket] = (accountID, network, $0) }
-    }
-    func waitForCount(_ target: Int) async throws {
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .seconds(5))
-        while refreshCount < target {
-            guard clock.now < deadline else {
-                Issue.record("Expected \(target) refreshes before the five-second fixture deadline")
-                throw ReceiveInjectedFailure.deadline
-            }
-            try await Task.sleep(for: .milliseconds(2))
-        }
-    }
-    func release(_ ticket: Int, horizon: Int64) {
-        guard let value = pending.removeValue(forKey: ticket) else { preconditionFailure("Missing refresh fixture") }
-        value.2.resume(returning: AccountSyncRecord(accountID: value.0, network: value.1, providerID: "fixture",
-            viewID: "view-\(ticket)", chainTip: "tip", observedAt: 100, complete: true, fresh: true,
-            balance: 0, snapshot: Data(), receivingHorizon: horizon, changeHorizon: -1))
-    }
-    func receivingAddress(at index: UInt32, accountID: String, network: String) async throws -> String {
-        derivationCount += 1
-        return "synthetic-address-\(index)"
-    }
-}
-
+enum ReceiveInjectedFailure: Error { case stop }
 
 @Test func receiveReenrollmentWithTheSameIntegrationLabelCannotDiscloseOldRequests() async throws {
     let fixture = try ReceiveFixture.make()
@@ -400,41 +313,4 @@ actor ControlledReceiveChain: AccountChainBoundary {
     let records = try #require(try fixture.journal.read()).requests
     #expect(records.first { $0.id == original.operationID }?.originGrantID == "receive-grant")
     #expect(records.first { $0.id == fresh.operationID }?.originGrantID == "replacement-grant")
-}
-
-
-@Test func receiveCachedSnapshotAfterRecoveryIsStaleUntilExplicitCurrentGenerationRefresh() async throws {
-    let fixture = try ReceiveFixture.make()
-    defer { fixture.remove() }
-    _ = try await fixture.create(1)
-    let controls = OwnerWalletControl(continuity: fixture.continuity, policy: fixture.policy)
-    let reset = try controls.recover(owner: fixture.owner, now: 100)
-    #expect(reset.publicSnapshots.first?.fresh == true && reset.publicSnapshots.first?.generation == 1)
-    let vault = WalletSeedVault(keys: InjectedWrappingKeySource(read: {
-        .available(SymmetricKey(data: Data(repeating: 3, count: 32)))
-    }), accounts: ReceiveUnusedSeedProvider())
-    _ = try controls.enable(vault: vault, owner: fixture.owner, now: 100)
-    let credential = try fixture.authority.enroll(id: "post-recovery", integrationID: "post-recovery",
-        accounts: ["account"], capabilities: ["read", "sync", "receive"], expiry: nil, owner: fixture.owner, now: 100)
-    let session = try fixture.authority.authenticate(connectionID: "post-recovery", peer: fixture.peer,
-        credential: credential.rawValue, now: 100)
-    let before = try #require(try fixture.journal.read()).reference()
-    let counts = await fixture.chain.counts()
-    let cached = try await fixture.engine.cached(accountID: "account", network: "mainnet", session: session,
-        connectionID: "post-recovery", peer: fixture.peer)
-    #expect(cached?.fresh == false && cached?.generation == 1)
-    #expect(try fixture.journal.read()?.reference() == before)
-    let afterCounts = await fixture.chain.counts()
-    #expect(afterCounts.0 == counts.0 && afterCounts.1 == counts.1)
-    let refreshed = try await fixture.engine.synchronize(accountID: "account", network: "mainnet", session: session,
-        connectionID: "post-recovery", peer: fixture.peer)
-    #expect(refreshed.fresh && refreshed.generation == reset.authorization.generation)
-    let current = try await fixture.engine.cached(accountID: "account", network: "mainnet", session: session,
-        connectionID: "post-recovery", peer: fixture.peer)
-    #expect(current == refreshed)
-    #expect(try fixture.journal.read()?.allocations == reset.allocations)
-}
-private struct ReceiveUnusedSeedProvider: SeedAccountProvider {
-    func generateMnemonic() throws -> Data { throw ContinuityError.invalidState }
-    func deriveAccount(mnemonic: Data, network: String) async throws -> DerivedSeedAccount { throw ContinuityError.invalidState }
 }

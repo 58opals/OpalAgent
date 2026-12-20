@@ -38,17 +38,17 @@ final class CapabilityService: Sendable {
         switch call {
         case .listWallets(let page):
             return .listWallets(try current { state in
-                let accounts = try visibleAccounts(state, context: context)
-                let items = accounts.isEmpty ? [] : [WalletSummary(scope: accounts[0].wallet, availability: .enabled)]
+                let account = try visibleAccount(state, context: context)
+                let items = [WalletSummary(scope: account.wallet, availability: .enabled)]
                 return try paginate(items, page: page, category: "wallets", account: nil, sequence: nil,
                                     state: state, context: context, identity: { $0.scope.walletID })
             })
         case .listAccounts(let request):
             return .listAccounts(try current { state in
-                let accounts = try visibleAccounts(state, context: context)
+                let account = try visibleAccount(state, context: context)
                 guard request.wallet.walletID == state.authorization.walletID,
                       request.wallet.network.rawValue == state.authorization.network else { throw ServiceProblem(.unavailable) }
-                let items = accounts.map { AccountSummary(scope: $0, readiness: readiness(state, account: $0)) }
+                let items = [AccountSummary(scope: account, readiness: readiness(state, account: account))]
                 return AccountList(wallet: request.wallet, page: try paginate(items, page: request.page,
                     category: "accounts", account: nil, sequence: nil, state: state, context: context,
                     identity: { $0.scope.accountID }))
@@ -137,10 +137,10 @@ final class CapabilityService: Sendable {
             return .createReceiveRequest(value)
         case .preparePayment(let request):
             try check(request.account, scope: .prepare, context: context)
-            let normalized = try Self.normalize(request.destinationAddress, network: request.account.wallet.network)
+            let script = try Self.destinationScript(request.destinationAddress, network: request.account.wallet.network)
             let result = try await payments.prepare(PaymentRequest(accountID: request.account.accountID,
                 network: request.account.wallet.network.rawValue, requestKey: request.requestKey.value,
-                destinationScript: normalized.script, amount: request.amountSatoshis,
+                destinationScript: script, amount: request.amountSatoshis,
                 feeRate: request.feeRateSatoshisPerByte, expiresAt: request.expiresAt), session: context.session,
                 connectionID: context.connectionID, peer: context.peer)
             return .preparePayment(try disclosePayment(result.payment.id, account: request.account, scope: .prepare, context: context))
@@ -210,7 +210,7 @@ final class CapabilityService: Sendable {
                 state.requests.contains(where: { $0.paymentID == id && $0.principalID == context.session.principal.integrationID &&
                     $0.originGrantID == context.session.principal.grantID }) else { throw ServiceProblem(.unavailable) }
             return try Self.projectPayment(PaymentSnapshot(payment: payment,
-                accountRestricted: Self.held(state, account: account), blocker: payment.blocker,
+                accountRestricted: state.isAccountRestricted(account.accountID), blocker: payment.blocker,
                 currentWalletGeneration: state.authorization.generation), account: account)
         }
     }
@@ -287,17 +287,17 @@ final class CapabilityService: Sendable {
             operation: .init(walletID: account.wallet.walletID, network: account.wallet.network.rawValue,
                 accountID: account.accountID, capability: scope.rawValue), now: clock.read().wall)
     }
-    private func visibleAccounts(_ state: CanonicalState, context: CapabilityConnectionContext) throws -> [AccountScope] {
+    private func visibleAccount(_ state: CanonicalState, context: CapabilityConnectionContext) throws -> AccountScope {
         guard let network = WalletNetwork(rawValue: state.authorization.network), let custody = state.custody else {
             throw ServiceProblem(.unavailable)
         }
         let account = try AccountScope(wallet: WalletScope(walletID: state.authorization.walletID, network: network), accountID: custody.accountID)
         try authorize(state, account: account, scope: .read, context: context)
-        return [account]
+        return account
     }
     private func cached(_ state: CanonicalState, account: AccountScope) throws -> AccountSyncRecord {
         guard let value = state.publicSnapshots.first(where: { $0.accountID == account.accountID && $0.network == account.wallet.network.rawValue }),
-              !value.snapshot.isEmpty, Self.hasObservation(value) else { throw ServiceProblem(.unavailable) }
+              Self.hasObservation(value) else { throw ServiceProblem(.unavailable) }
         return value
     }
     private func readiness(_ state: CanonicalState, account: AccountScope) -> AccountReadiness {
@@ -310,15 +310,12 @@ final class CapabilityService: Sendable {
         if state.mode != .enabled { blockers.append(.authorizationUnavailable) }
         if state.history != .complete { blockers.append(.historyIncomplete) }
         if state.custody?.accountID != account.accountID { blockers.append(.custodyUnavailable) }
-        if held(state, account: account) { blockers.append(.accountRestricted) }
+        if state.isAccountRestricted(account.accountID) { blockers.append(.accountRestricted) }
         if let snapshot = state.publicSnapshots.first(where: { $0.accountID == account.accountID && $0.network == account.wallet.network.rawValue }) {
             if !snapshot.fresh || snapshot.generation != state.authorization.generation { blockers.append(.staleSnapshot) }
             if !snapshot.complete { blockers.append(.incompleteSnapshot) }
         } else { blockers.append(.staleSnapshot) }
         return AccountReadiness(state: blockers.isEmpty ? .unavailable : .blocked, blockers: blockers)
-    }
-    private static func held(_ state: CanonicalState, account: AccountScope) -> Bool {
-        state.gates.contains { $0.accountID == account.accountID && (!$0.liabilityIDs.isEmpty || !$0.restrictions.isEmpty) }
     }
     static func projectSyncStatus(record: AccountSyncRecord?, account: AccountScope, state: CanonicalState) -> SyncStatusProjection {
         SyncStatusProjection(account: account, observation: record.flatMap { hasObservation($0) ? observation($0, generation: state.authorization.generation) : nil },
@@ -349,7 +346,7 @@ final class CapabilityService: Sendable {
             let change: [ChangeOutput]
             if value.change.isEmpty { change = [] }
             else {
-                let decoded = try JSONDecoder().decode(ChangePayload.self, from: value.change)
+                let decoded = try JSONDecoder().decode(BaseChangePayload.self, from: value.change)
                 guard let amount = Int64(exactly: decoded.amount) else { throw ServiceProblem(.unavailable) }
                 change = [ChangeOutput(lockingScriptHex: hex(decoded.script), amountSatoshis: amount)]
             }
@@ -388,16 +385,15 @@ final class CapabilityService: Sendable {
             ordinaryAdmissions: payment.ordinaryAdmissions, latestAttempt: attempt, lastReconciliationAt: payment.lastReconciliationAt,
             observationSequence: payment.observationSequence, transactionID: payment.transactionID.isEmpty ? nil : payment.transactionID)
     }
-    private struct ChangePayload: Decodable { var index: UInt32; var amount: UInt64; var script: Data }
     private static func identity(id: String, key: String, account: AccountScope) throws -> OperationIdentity {
         OperationIdentity(selector: try OperationSelector(account: account, operationID: id), requestKey: try RequestKey(key))
     }
-    private static func normalize(_ spelling: String, network: WalletNetwork) throws -> (script: Data, address: String) {
+    private static func destinationScript(_ spelling: String, network: WalletNetwork) throws -> Data {
         guard let environment = OpalBase.Network.Environment(rawValue: network.rawValue) else { throw ServiceProblem(.invalidRequest) }
         do {
             let parsed = try OpalBase.Address(spelling, network: environment)
             let canonical = try OpalBase.Address(script: parsed.lockingScript, network: environment)
-            return (OpalBase.Transaction.Output(value: 0, address: canonical).lockingScript, canonical.string)
+            return OpalBase.Transaction.Output(value: 0, address: canonical).lockingScript
         } catch { throw ServiceProblem(.invalidRequest) }
     }
     private static func canonicalAddress(script: Data, network: WalletNetwork) throws -> String {

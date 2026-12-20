@@ -45,7 +45,7 @@ private actor RecordingCapabilityTransport: CapabilityTransport {
     init(response: CapabilityResponse) { self.response = response }
     func send(_ request: CapabilityRequest) async throws -> CapabilityResponse { requests.append(request); return response }
 }
-private func client(_ result: CapabilityResult, version: Int = ServiceStatus.currentProtocolVersion) -> CapabilityClient {
+func capabilityClient(_ result: CapabilityResult, version: Int = ServiceStatus.currentProtocolVersion) -> CapabilityClient {
     CapabilityClient(transport: FixedCapabilityTransport(response: CapabilityResponse(protocolVersion: version, result: result)))
 }
 
@@ -62,9 +62,9 @@ func capabilityClientAcceptsAndForwardsAllTwelveTypedContracts(_ method: Capabil
 @Test func capabilityClientDefaultsToUnavailableAndRejectsWrongVersionOrKind() async throws {
     let (call, result) = try capabilityFixture(.getBalance)
     await #expect(throws: ClientFailure.unavailable) { try await CapabilityClient().call(call) }
-    await #expect(throws: ClientFailure.incompatibleProtocol) { try await client(result, version: ServiceStatus.currentProtocolVersion + 1).call(call) }
+    await #expect(throws: ClientFailure.incompatibleProtocol) { try await capabilityClient(result, version: ServiceStatus.currentProtocolVersion + 1).call(call) }
     let wrongKind = try capabilityFixture(.getSyncStatus).1
-    await #expect(throws: CapabilityFailure.invalidResponse) { try await client(wrongKind).call(call) }
+    await #expect(throws: CapabilityFailure.invalidResponse) { try await capabilityClient(wrongKind).call(call) }
 }
 
 @Test(arguments: [CapabilityMethod.listAccounts, .getBalance, .listTransactions, .listUTXOs, .getSyncStatus, .synchronizeAccount, .createReceiveRequest, .preparePayment, .submitPayment, .getOperation, .cancelOperation])
@@ -72,7 +72,7 @@ func capabilityClientRejectsForeignWalletAccountOrNetwork(_ method: CapabilityMe
     let (call, result) = try capabilityFixture(method)
     let foreignAccount = try capabilityAccount("account-b", walletID: "wallet-b", network: .chipnet)
     let foreign = try replacingAccount(result, with: foreignAccount)
-    await #expect(throws: CapabilityFailure.invalidResponse) { try await client(foreign).call(call) }
+    await #expect(throws: CapabilityFailure.invalidResponse) { try await capabilityClient(foreign).call(call) }
 }
 
 @Test(arguments: [CapabilityMethod.submitPayment, .getOperation, .cancelOperation])
@@ -83,7 +83,7 @@ func capabilityClientRejectsAnotherImmutableOperation(_ method: CapabilityMethod
     let other = PaymentOperation(identity: otherIdentity, request: payment.request, state: payment.state, preview: payment.preview)
     let response: CapabilityResult
     switch method { case .submitPayment: response = .submitPayment(other); case .getOperation: response = .getOperation(.payment(other)); default: response = .cancelOperation(.payment(other)) }
-    await #expect(throws: CapabilityFailure.invalidResponse) { try await client(response).call(call) }
+    await #expect(throws: CapabilityFailure.invalidResponse) { try await capabilityClient(response).call(call) }
 }
 
 @Test func capabilityClientBindsRetainedKeyAndEffectAndPrepareNumericContext() async throws {
@@ -92,13 +92,13 @@ func capabilityClientRejectsAnotherImmutableOperation(_ method: CapabilityMethod
     let badKey = try RequestKey(String(repeating: "02", count: 16))
     let wrongIdentity = OperationIdentity(selector: payment.identity.selector, requestKey: badKey)
     let wrongKey = PaymentOperation(identity: wrongIdentity, request: payment.request, state: payment.state, preview: payment.preview)
-    await #expect(throws: CapabilityFailure.invalidResponse) { try await client(.preparePayment(wrongKey)).call(call) }
+    await #expect(throws: CapabilityFailure.invalidResponse) { try await capabilityClient(.preparePayment(wrongKey)).call(call) }
     let lookup = CapabilityCall.getOperation(.request(account: payment.request.account, effect: .createReceiveRequest, key: payment.identity.requestKey))
-    await #expect(throws: CapabilityFailure.invalidResponse) { try await client(.getOperation(.payment(payment))).call(lookup) }
+    await #expect(throws: CapabilityFailure.invalidResponse) { try await capabilityClient(.getOperation(.payment(payment))).call(lookup) }
     let different = try PreparePaymentRequest(account: payment.request.account, requestKey: payment.request.requestKey,
         destinationAddress: payment.request.destinationAddress, amountSatoshis: 500, feeRateSatoshisPerByte: 2, expiresAt: 500)
     let wrongContext = PaymentOperation(identity: payment.identity, request: different, state: payment.state, preview: payment.preview)
-    await #expect(throws: CapabilityFailure.invalidResponse) { try await client(.preparePayment(wrongContext)).call(call) }
+    await #expect(throws: CapabilityFailure.invalidResponse) { try await capabilityClient(.preparePayment(wrongContext)).call(call) }
 }
 
 @Test func capabilityClientDoesNotInventAnAddressNormalizerForSemanticReplay() async throws {
@@ -108,37 +108,37 @@ func capabilityClientRejectsAnotherImmutableOperation(_ method: CapabilityMethod
         destinationAddress: payment.request.destinationAddress.uppercased(), amountSatoshis: payment.request.amountSatoshis,
         feeRateSatoshisPerByte: payment.request.feeRateSatoshisPerByte, expiresAt: payment.request.expiresAt)
     let retained = PaymentOperation(identity: payment.identity, request: alternateDisplay, state: payment.state, preview: payment.preview)
-    #expect(try await client(.preparePayment(retained)).call(call) == .preparePayment(retained))
+    #expect(try await capabilityClient(.preparePayment(retained)).call(call) == .preparePayment(retained))
 }
 
 @Test func capabilityClientRejectsOversizedOrDuplicatePagesAndHonorsRequestedLimit() async throws {
     let account = try capabilityAccount()
     let tooMany = CapabilityPage(items: try (0..<41).map { index in WalletSummary(scope: try WalletScope(walletID: "wallet-\(index)", network: .mainnet)) })
-    await #expect(throws: CapabilityFailure.invalidResponse) { try await client(.listWallets(tooMany)).call(.listWallets(try PageRequest())) }
+    await #expect(throws: CapabilityFailure.invalidResponse) { try await capabilityClient(.listWallets(tooMany)).call(.listWallets(try PageRequest())) }
     let wallets = CapabilityPage(items: [WalletSummary(scope: account.wallet), WalletSummary(scope: try WalletScope(walletID: "wallet-b", network: .mainnet))])
-    await #expect(throws: CapabilityFailure.invalidResponse) { try await client(.listWallets(wallets)).call(.listWallets(try PageRequest(limit: 1))) }
+    await #expect(throws: CapabilityFailure.invalidResponse) { try await capabilityClient(.listWallets(wallets)).call(.listWallets(try PageRequest(limit: 1))) }
     let duplicates = CapabilityPage(items: [WalletSummary(scope: account.wallet), WalletSummary(scope: account.wallet)])
-    await #expect(throws: CapabilityFailure.invalidResponse) { try await client(.listWallets(duplicates)).call(.listWallets(try PageRequest(limit: 2))) }
-    #expect(try await client(.listWallets(wallets)).call(.listWallets(try PageRequest(limit: 40))) == .listWallets(wallets))
+    await #expect(throws: CapabilityFailure.invalidResponse) { try await capabilityClient(.listWallets(duplicates)).call(.listWallets(try PageRequest(limit: 2))) }
+    #expect(try await capabilityClient(.listWallets(wallets)).call(.listWallets(try PageRequest(limit: 40))) == .listWallets(wallets))
 }
 
 @Test func capabilityClientRejectsMalformedPaymentProjectionAndUnknownState() async throws {
     let (call, result) = try capabilityFixture(.preparePayment)
     let payment = try paymentValue(result)
     let missingPreview = PaymentOperation(identity: payment.identity, request: payment.request, state: .ready, preview: nil)
-    await #expect(throws: CapabilityFailure.invalidResponse) { try await client(.preparePayment(missingPreview)).call(call) }
+    await #expect(throws: CapabilityFailure.invalidResponse) { try await capabilityClient(.preparePayment(missingPreview)).call(call) }
     let preview = try #require(payment.preview)
     let wrongAmount = PaymentPreviewProjection(canonicalDestinationAddress: preview.canonicalDestinationAddress, destinationScriptHex: preview.destinationScriptHex,
         amountSatoshis: 501, feeSatoshis: preview.feeSatoshis, selectedInputs: preview.selectedInputs, change: preview.change, templateDigest: preview.templateDigest, leaseDeadline: preview.leaseDeadline)
     await #expect(throws: CapabilityFailure.invalidResponse) {
-        try await client(.preparePayment(PaymentOperation(identity: payment.identity, request: payment.request, state: .prepared, preview: wrongAmount))).call(call)
+        try await capabilityClient(.preparePayment(PaymentOperation(identity: payment.identity, request: payment.request, state: .prepared, preview: wrongAmount))).call(call)
     }
     var encoded = String(decoding: try JSONEncoder().encode(CapabilityResponse(result: result)), as: UTF8.self)
     encoded = encoded.replacingOccurrences(of: "\"prepared\"", with: "\"ownerApprovedForever\"")
     #expect(throws: (any Error).self) { try JSONDecoder().decode(CapabilityResponse.self, from: Data(encoded.utf8)) }
     let account = try capabilityAccount()
     let malformed = BalanceProjection(account: account, totalSatoshis: -1, observation: SnapshotObservation(providerID: "provider-a", viewID: "view-a", chainTip: "tip-a", sequence: 1, observedAt: 100, generation: 2, fresh: true, complete: true))
-    await #expect(throws: CapabilityFailure.invalidResponse) { try await client(.getBalance(malformed)).call(.getBalance(account)) }
+    await #expect(throws: CapabilityFailure.invalidResponse) { try await capabilityClient(.getBalance(malformed)).call(.getBalance(account)) }
 }
 
 private func paymentValue(_ result: CapabilityResult) throws -> PaymentOperation {
@@ -172,7 +172,7 @@ func capabilityClientRejectsMismatchedReceiveAndSyncKeys(_ method: CapabilityMet
     case .createReceiveRequest(let v): response = .createReceiveRequest(ReceiveOperation(identity: OperationIdentity(selector: v.identity.selector, requestKey: key), state: v.state, allocation: v.allocation, closeReason: v.closeReason, blocker: v.blocker))
     default: throw CapabilityFailure.invalidResponse
     }
-    await #expect(throws: CapabilityFailure.invalidResponse) { try await client(response).call(call) }
+    await #expect(throws: CapabilityFailure.invalidResponse) { try await capabilityClient(response).call(call) }
 }
 
 @Test func capabilityResponsesRejectFractionalAmountsAndHardenedReceiveIndexes() async throws {
@@ -186,5 +186,5 @@ func capabilityClientRejectsMismatchedReceiveAndSyncKeys(_ method: CapabilityMet
     guard case .createReceiveRequest(let v) = result else { throw CapabilityFailure.invalidResponse }
     let allocation = try #require(v.allocation)
     let hardened = ReceiveOperation(identity: v.identity, state: .allocated, allocation: ReceiveAllocationProjection(address: allocation.address, index: 0x8000_0000))
-    await #expect(throws: CapabilityFailure.invalidResponse) { try await client(.createReceiveRequest(hardened)).call(call) }
+    await #expect(throws: CapabilityFailure.invalidResponse) { try await capabilityClient(.createReceiveRequest(hardened)).call(call) }
 }

@@ -16,7 +16,6 @@ public struct OwnerControlClient: Sendable {
         try validateOwnerInput(call)
         let response = try await transport.send(OwnerControlRequest(call: call))
         guard response.protocolVersion == ServiceStatus.currentProtocolVersion else { throw ClientFailure.incompatibleProtocol }
-        guard response.result.method == call.method else { throw CapabilityFailure.invalidResponse }
         try validateOwnerResult(response.result, for: call)
         return response.result
     }
@@ -93,9 +92,8 @@ private func validateOwnerResult(_ result: OwnerControlResult, for call: OwnerCo
     case (.listPayments(let request), .listPayments(let value)):
         try requireCapabilityResponse(value.wallet == request.wallet && value.walletGeneration > 0 &&
             validCapabilityHex(value.snapshotID, byteCount: 32) &&
-            value.page.items.count <= request.page.limit && value.page.items.count <= PageRequest.maximumCount &&
-            (value.page.nextCursor.map(validCapabilityIdentifier) ?? true) &&
             Set(value.page.items.map { $0.identity.selector.operationID }).count == value.page.items.count)
+        try validateCapabilityPage(value.page, request: request.page)
         for payment in value.page.items {
             try validateCapabilityOperation(.payment(payment))
             try requireCapabilityResponse(payment.identity.selector.account.wallet == request.wallet)

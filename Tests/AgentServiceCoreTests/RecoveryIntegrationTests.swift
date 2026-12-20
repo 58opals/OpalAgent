@@ -75,7 +75,7 @@ struct RecoveryIntegrationTests {
         let receive = ReceiveEngine(continuity: fixture.continuity, policy: fixture.policy,
             boundary: RecoveryReceiveBoundary(), clock: RecoveryClock())
         await #expect(throws: ContinuityError.recoveryRequired) {
-            try await receive.create(ReceiveRequest(accountID: "account", network: "mainnet", requestKey: String(repeating: "d", count: 32)),
+            try await receive.create(AccountOperationRequest(accountID: "account", network: "mainnet", requestKey: String(repeating: "d", count: 32)),
                 session: session, connectionID: "connection", peer: fixture.peer)
         }
         #expect(fixture.continuity.status() == .quarantined)
@@ -416,7 +416,7 @@ private struct RecoveryProcessTests {
         target.commitID = "interrupted-receive-target"
         target.allocations[0].issuedIndices.append(2)
         target.allocations[0].issuedHighWater = 2
-        let receive = ReceiveRequest(accountID: "account", network: "mainnet", requestKey: String(repeating: "d", count: 32))
+        let receive = AccountOperationRequest(accountID: "account", network: "mainnet", requestKey: String(repeating: "d", count: 32))
         let allocation = ReceiveAllocation(operationID: "published-receive", accountID: "account", network: "mainnet",
             index: 2, address: "disposable-receive-two")
         target.requests.append(RequestRecord(id: allocation.operationID, principalID: "integration",

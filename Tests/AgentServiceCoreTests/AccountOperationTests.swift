@@ -37,11 +37,11 @@ private actor OperationChain: AccountChainBoundary {
         let ticket = refreshCount
         return try await withCheckedThrowingContinuation { pending[ticket] = (accountID, network, $0) }
     }
-    func release(_ ticket: Int, complete: Bool = true, fresh: Bool = true) {
+    func release(_ ticket: Int, complete: Bool = true, fresh: Bool = true, receivingHorizon: Int64 = -1) {
         guard let value = pending.removeValue(forKey: ticket) else { preconditionFailure("Missing operation refresh") }
         value.2.resume(returning: AccountSyncRecord(accountID: value.0, network: value.1, providerID: "fixture-provider",
             viewID: "fixture-view-\(ticket)", chainTip: "fixture-tip", observedAt: 100, complete: complete, fresh: fresh,
-            balance: complete ? 0 : nil, snapshot: Data("{}".utf8), receivingHorizon: -1, changeHorizon: -1))
+            balance: complete ? 0 : nil, snapshot: Data("{}".utf8), receivingHorizon: receivingHorizon, changeHorizon: -1))
     }
     func fail(_ ticket: Int) {
         guard let value = pending.removeValue(forKey: ticket) else { preconditionFailure("Missing operation refresh") }
@@ -60,10 +60,6 @@ private actor OperationChain: AccountChainBoundary {
 }
 
 private extension ReceiveFixture {
-    func operationRequest(_ index: Int) -> AccountOperationRequest {
-        let value = request(index)
-        return .init(accountID: value.accountID, network: value.network, requestKey: value.requestKey)
-    }
     func operationEngine(_ chain: any AccountChainBoundary, clock: any PaymentClock = ReceiveClock()) -> ReceiveEngine {
         ReceiveEngine(continuity: continuity, policy: policy, boundary: chain, clock: clock)
     }
@@ -74,7 +70,7 @@ private extension ReceiveFixture {
     defer { fixture.remove() }
     let chain = OperationChain()
     let engine = fixture.operationEngine(chain)
-    let request = fixture.operationRequest(101)
+    let request = fixture.request(101)
     let first = try await engine.synchronize(request, session: fixture.session, connectionID: "connection", peer: fixture.peer)
     #expect(first.state == .pending && first.effect == .synchronize)
     try await operationEventually("First keyed sync must start one refresh") { await chain.counts().0 == 1 }
@@ -115,6 +111,77 @@ private extension ReceiveFixture {
     #expect(await chain.counts() == (1, 0))
 }
 
+@Test func outOfOrderKeyedSyncCannotReplaceANewerPublicSnapshot() async throws {
+    let fixture = try ReceiveFixture.make()
+    defer { fixture.remove() }
+    let chain = OperationChain()
+    let engine = fixture.operationEngine(chain)
+    let first = try await engine.synchronize(fixture.request(1), session: fixture.session,
+        connectionID: "connection", peer: fixture.peer)
+    try await operationEventually("First sync must reach refresh") { await chain.counts().0 == 1 }
+    let second = try await engine.synchronize(fixture.request(2), session: fixture.session,
+        connectionID: "connection", peer: fixture.peer)
+    try await operationEventually("Second sync must reach refresh") { await chain.counts().0 == 2 }
+    await chain.release(2, receivingHorizon: 19)
+    try await operationEventually("The newer sync must retain its observation") {
+        try await engine.get(id: second.operationID, accountID: "account", network: "mainnet", session: fixture.session,
+            connectionID: "connection", peer: fixture.peer).observation?.receivingHorizon == 19
+    }
+    await chain.release(1, receivingHorizon: 0)
+    try await operationEventually("The stale sync must close") {
+        try await engine.get(id: first.operationID, accountID: "account", network: "mainnet", session: fixture.session,
+            connectionID: "connection", peer: fixture.peer).state == .closed
+    }
+    let stale = try await engine.get(id: first.operationID, accountID: "account", network: "mainnet",
+        session: fixture.session, connectionID: "connection", peer: fixture.peer)
+    #expect(stale.closeReason == .failed && stale.blocker == .staleContext && stale.observation == nil)
+    let latest = try #require(try fixture.journal.read()?.publicSnapshots.first)
+    #expect(latest.receivingHorizon == 19 && latest.viewID == "fixture-view-2")
+}
+
+@Test func cachedSnapshotAfterRecoveryStaysStaleUntilKeyedSync() async throws {
+    let fixture = try ReceiveFixture.make()
+    defer { fixture.remove() }
+    _ = try await fixture.create(1)
+    let controls = OwnerWalletControl(continuity: fixture.continuity, policy: fixture.policy)
+    let reset = try controls.recover(owner: fixture.owner, now: 100)
+    #expect(reset.publicSnapshots.first?.fresh == true && reset.publicSnapshots.first?.generation == 1)
+    let vault = WalletSeedVault(keys: InjectedWrappingKeySource(read: {
+        .available(SymmetricKey(data: Data(repeating: 3, count: 32)))
+    }), accounts: ReceiveUnusedSeedProvider())
+    _ = try controls.enable(vault: vault, owner: fixture.owner, now: 100)
+    let credential = try fixture.authority.enroll(id: "post-recovery", integrationID: "post-recovery",
+        accounts: ["account"], capabilities: ["read", "sync", "receive"], expiry: nil, owner: fixture.owner, now: 100)
+    let session = try fixture.authority.authenticate(connectionID: "post-recovery", peer: fixture.peer,
+        credential: credential.rawValue, now: 100)
+    let before = try #require(try fixture.journal.read()).reference()
+    let counts = await fixture.chain.counts()
+    let cached = try await fixture.engine.cached(accountID: "account", network: "mainnet", session: session,
+        connectionID: "post-recovery", peer: fixture.peer)
+    #expect(cached?.fresh == false && cached?.generation == 1)
+    #expect(try fixture.journal.read()?.reference() == before)
+    let afterCounts = await fixture.chain.counts()
+    #expect(afterCounts.0 == counts.0 && afterCounts.1 == counts.1)
+    let pending = try await fixture.engine.synchronize(fixture.request(2), session: session,
+        connectionID: "post-recovery", peer: fixture.peer)
+    try await operationEventually("Keyed sync must complete in the recovered generation") {
+        try await fixture.engine.get(id: pending.operationID, accountID: "account", network: "mainnet", session: session,
+            connectionID: "post-recovery", peer: fixture.peer).state == .completed
+    }
+    let completed = try await fixture.engine.get(id: pending.operationID, accountID: "account", network: "mainnet",
+        session: session, connectionID: "post-recovery", peer: fixture.peer)
+    let refreshed = try #require(completed.observation)
+    #expect(refreshed.fresh && refreshed.generation == reset.authorization.generation)
+    let current = try await fixture.engine.cached(accountID: "account", network: "mainnet", session: session,
+        connectionID: "post-recovery", peer: fixture.peer)
+    #expect(current == refreshed)
+    #expect(try fixture.journal.read()?.allocations == reset.allocations)
+}
+private struct ReceiveUnusedSeedProvider: SeedAccountProvider {
+    func generateMnemonic() throws -> Data { throw ContinuityError.invalidState }
+    func deriveAccount(mnemonic: Data, network: String) async throws -> DerivedSeedAccount { throw ContinuityError.invalidState }
+}
+
 @Test func pendingReceiveCoalescesLostReplyAndPollsWithoutAllocatingTwice() async throws {
     let fixture = try ReceiveFixture.make()
     defer { fixture.remove() }
@@ -131,12 +198,14 @@ private extension ReceiveFixture {
     #expect(pending.state == .pending && pending.allocation == nil)
     #expect(try fixture.continuity.inspect { try $0.reference() } == reference)
     let awaited = Task { try await engine.create(request, session: fixture.session, connectionID: "connection", peer: fixture.peer) }
+    let secondWaiter = Task { try await engine.create(request, session: fixture.session, connectionID: "connection", peer: fixture.peer) }
     await chain.release(1)
     let allocation = try await awaited.value
+    #expect(try await secondWaiter.value == allocation)
     #expect(allocation.operationID == first.operationID && allocation.index == 0)
     let retained = try await engine.createOperation(request, session: fixture.session, connectionID: "connection", peer: fixture.peer)
     #expect(retained.state == .allocated && retained.allocation == allocation)
-    #expect(try await engine.lookup(request: fixture.operationRequest(102), effect: .receive, session: fixture.session,
+    #expect(try await engine.lookup(request: request, effect: .receive, session: fixture.session,
         connectionID: "connection", peer: fixture.peer) == retained)
     #expect(await chain.counts() == (1, 1))
     let state = try fixture.continuity.inspect { $0 }
@@ -175,7 +244,7 @@ private extension ReceiveFixture {
     defer { fixture.remove() }
     let chain = OperationChain()
     let engine = fixture.operationEngine(chain)
-    let request = fixture.operationRequest(104)
+    let request = fixture.request(104)
     let pending = try await engine.synchronize(request, session: fixture.session, connectionID: "connection", peer: fixture.peer)
     try await operationEventually("Sync must reach injected failure") { await chain.counts().0 == 1 }
     await chain.fail(1)
@@ -196,7 +265,7 @@ func pendingAccountOperationIsInvalidatedBySQLiteRestart(effect: AccountOperatio
     defer { fixture.remove() }
     let chain = OperationChain()
     let engine = fixture.operationEngine(chain)
-    let request = fixture.operationRequest(105)
+    let request = fixture.request(105)
     let pending: AccountOperationSnapshot
     if effect == .receive {
         pending = try await engine.createOperation(fixture.request(105), session: fixture.session, connectionID: "connection", peer: fixture.peer)
@@ -272,7 +341,7 @@ func pendingAccountOperationIsInvalidatedBySQLiteRestart(effect: AccountOperatio
             connectionID: "replacement", peer: fixture.peer)
     }
     await #expect(throws: PaymentFailure.unavailable) {
-        try await engine.lookup(request: fixture.operationRequest(107), effect: .receive, session: session,
+        try await engine.lookup(request: fixture.request(107), effect: .receive, session: session,
             connectionID: "replacement", peer: fixture.peer)
     }
     #expect(try fixture.continuity.inspect { $0.allocations.isEmpty && $0.publicSnapshots.first?.fresh == false })
@@ -314,7 +383,7 @@ func pendingAccountOperationIsInvalidatedBySQLiteRestart(effect: AccountOperatio
     }
     let sync = try ReceiveFixture.make(capabilities: ["sync"])
     defer { sync.remove() }
-    let request = sync.operationRequest(110)
+    let request = sync.request(110)
     let first = try await sync.engine.synchronize(request, session: sync.session, connectionID: "connection", peer: sync.peer)
     try await operationEventually("Sync-only grant must receive a completed command response") {
         try await sync.engine.synchronize(request, session: sync.session, connectionID: "connection", peer: sync.peer).state == .completed
@@ -333,7 +402,7 @@ func unrelatedCapabilitiesCannotStartReceiveOrSync(capabilities: [String]) async
     defer { fixture.remove() }
     await #expect(throws: AuthorizationFailure.scopeDenied) { try await fixture.create(111) }
     await #expect(throws: AuthorizationFailure.scopeDenied) {
-        try await fixture.engine.synchronize(fixture.operationRequest(111), session: fixture.session,
+        try await fixture.engine.synchronize(fixture.request(111), session: fixture.session,
             connectionID: "connection", peer: fixture.peer)
     }
     #expect(try fixture.continuity.inspect { $0.requests.isEmpty && $0.allocations.isEmpty && $0.publicSnapshots.isEmpty })
@@ -349,7 +418,7 @@ func unrelatedCapabilitiesCannotStartReceiveOrSync(capabilities: [String]) async
 func restoredUnknownAccountOperationVersionCannotReachStartupOrEffects(effect: AccountOperationEffect) async throws {
     let fixture = try ReceiveFixture.make()
     defer { fixture.remove() }
-    let request = fixture.operationRequest(112)
+    let request = fixture.request(112)
     var state = try fixture.continuity.inspect { $0 }
     var record = RequestRecord(id: "future-account-operation", principalID: "receive-integration",
         method: effect.method, key: request.requestKey, binding: try paymentEncoding(request), disposition: .unsubmitted,

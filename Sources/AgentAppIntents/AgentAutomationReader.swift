@@ -15,9 +15,9 @@ public struct AgentAutomationReader: Sendable {
             guard identifiers.count <= 40, Set(identifiers).count == identifiers.count,
                   identifiers.allSatisfy(automationIdentifier) else { throw AgentAutomationFailure.invalidReference }
         }
-        let session = try await begin()
+        let session = try await access.beginSession(required: .read)
         let values = try await accountReferences(session)
-        try await finish(session.binding)
+        try await access.checkDisclosure(session.binding)
         guard let identifiers else { return values.map(\.entity) }
         let byID = Dictionary(uniqueKeysWithValues: values.map { ($0.entity.id, $0.entity) })
         return identifiers.compactMap { byID[$0] }
@@ -25,7 +25,7 @@ public struct AgentAutomationReader: Sendable {
 
     public func inspect(accountID: String) async throws -> AgentAccountSnapshot {
         guard automationIdentifier(accountID) else { throw AgentAutomationFailure.invalidReference }
-        let session = try await begin()
+        let session = try await access.beginSession(required: .read)
         guard let reference = try await accountReferences(session).first(where: { $0.entity.id == accountID }) else {
             throw AgentAutomationFailure.invalidReference
         }
@@ -43,25 +43,11 @@ public struct AgentAutomationReader: Sendable {
             }
             balance = value
         }
-        try await finish(session.binding)
+        try await access.checkDisclosure(session.binding)
         let snapshotID = try automationIdentity([accountID, "snapshot"], encoded: before.observation)
         return try AgentAccountSnapshot(id: snapshotID, account: reference.entity, balance: balance, status: before)
     }
 
-    private func begin() async throws -> AgentAutomationSession {
-        try Task.checkCancellation()
-        guard await access.isKnownUnlocked() else { throw AgentAutomationFailure.locked }
-        let session = try await access.openSession()
-        guard session.binding.scopes.contains(.read) else { throw AgentAutomationFailure.scopeDenied }
-        try await finish(session.binding)
-        return session
-    }
-    private func finish(_ binding: AgentAutomationBinding) async throws {
-        try Task.checkCancellation()
-        guard await access.isKnownUnlocked() else { throw AgentAutomationFailure.locked }
-        try await access.validate(binding: binding)
-        try Task.checkCancellation()
-    }
     private func accountReferences(_ session: AgentAutomationSession) async throws -> [(entity: AgentAccountEntity, scope: AccountScope)] {
         let request = WalletPageRequest(wallet: session.binding.wallet, page: try PageRequest(limit: 40))
         guard case .listAccounts(let accounts) = try await session.client.call(.listAccounts(request)) else {
@@ -74,8 +60,7 @@ public struct AgentAutomationReader: Sendable {
         return try accounts.page.items.map { summary in
             guard summary.scope.wallet == session.binding.wallet,
                   session.binding.accountIDs.contains(summary.scope.accountID) else { throw AgentAutomationFailure.invalidResponse }
-            return (AgentAccountEntity(id: try automationAccountID(binding: session.binding, account: summary.scope),
-                                       network: summary.scope.wallet.network.rawValue), summary.scope)
+            return (try AgentAccountEntity(binding: session.binding, scope: summary.scope), summary.scope)
         }
     }
 }

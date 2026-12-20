@@ -16,7 +16,6 @@ public struct CapabilityClient: Sendable {
     public func call(_ call: CapabilityCall) async throws -> CapabilityResult {
         let response = try await transport.send(CapabilityRequest(call: call))
         guard response.protocolVersion == ServiceStatus.currentProtocolVersion else { throw ClientFailure.incompatibleProtocol }
-        guard response.result.method == call.method else { throw CapabilityFailure.invalidResponse }
         try validate(response.result, for: call)
         return response.result
     }
@@ -48,8 +47,8 @@ func validateCapabilityReadiness(_ readiness: AccountReadiness) throws {
     try requireCapabilityResponse(Set(readiness.blockers).count == readiness.blockers.count &&
         (readiness.state != .ready || readiness.blockers.isEmpty) && (readiness.state != .blocked || !readiness.blockers.isEmpty))
 }
-private func validate<Item>(_ page: CapabilityPage<Item>, request: PageRequest) throws {
-    try requireCapabilityResponse(page.items.count <= request.limit && page.items.count <= PageRequest.maximumCount)
+func validateCapabilityPage<Item>(_ page: CapabilityPage<Item>, request: PageRequest) throws {
+    try requireCapabilityResponse(page.items.count <= request.limit)
     try requireCapabilityResponse(page.nextCursor.map(validCapabilityIdentifier) ?? true)
 }
 private func validate(_ outpoint: Outpoint) throws { try requireCapabilityResponse(validCapabilityHex(outpoint.transactionID, byteCount: 32)) }
@@ -110,11 +109,11 @@ private func bind(_ operation: OperationProjection, to request: KeyedAccountRequ
 private func validate(_ result: CapabilityResult, for call: CapabilityCall) throws {
     switch (call, result) {
     case (.listWallets(let request), .listWallets(let page)):
-        try validate(page, request: request)
+        try validateCapabilityPage(page, request: request)
         try requireCapabilityResponse(Set(page.items.map(\.scope)).count == page.items.count)
     case (.listAccounts(let request), .listAccounts(let value)):
         try requireCapabilityResponse(value.wallet == request.wallet && value.page.items.allSatisfy { $0.scope.wallet == request.wallet })
-        try validate(value.page, request: request.page)
+        try validateCapabilityPage(value.page, request: request.page)
         try requireCapabilityResponse(Set(value.page.items.map(\.scope)).count == value.page.items.count)
         for item in value.page.items { try validateCapabilityReadiness(item.readiness) }
     case (.getBalance(let account), .getBalance(let value)):
@@ -122,7 +121,7 @@ private func validate(_ result: CapabilityResult, for call: CapabilityCall) thro
         try validateCapabilityObservation(value.observation); try validateCapabilityReadiness(value.readiness)
     case (.listTransactions(let request), .listTransactions(let value)):
         try requireCapabilityResponse(value.account == request.account)
-        try validateCapabilityObservation(value.observation); try validateCapabilityReadiness(value.readiness); try validate(value.page, request: request.page)
+        try validateCapabilityObservation(value.observation); try validateCapabilityReadiness(value.readiness); try validateCapabilityPage(value.page, request: request.page)
         try requireCapabilityResponse(Set(value.page.items.map(\.transactionID)).count == value.page.items.count)
         for item in value.page.items {
             try requireCapabilityResponse(validCapabilityHex(item.transactionID, byteCount: 32) &&
@@ -130,7 +129,7 @@ private func validate(_ result: CapabilityResult, for call: CapabilityCall) thro
         }
     case (.listUTXOs(let request), .listUTXOs(let value)):
         try requireCapabilityResponse(value.account == request.account)
-        try validateCapabilityObservation(value.observation); try validateCapabilityReadiness(value.readiness); try validate(value.page, request: request.page)
+        try validateCapabilityObservation(value.observation); try validateCapabilityReadiness(value.readiness); try validateCapabilityPage(value.page, request: request.page)
         try requireCapabilityResponse(Set(value.page.items.map(\.outpoint)).count == value.page.items.count)
         for item in value.page.items {
             try validate(item.outpoint); try requireCapabilityResponse((0...2_100_000_000_000_000).contains(item.amountSatoshis))

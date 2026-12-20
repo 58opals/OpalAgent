@@ -16,11 +16,6 @@ struct AccountSyncRecord: Codable, Equatable, Sendable {
     var sequence: UInt64 = 0
     var generation: UInt64 = 0
 }
-struct ReceiveRequest: Codable, Equatable, Sendable {
-    var accountID: String
-    var network: String
-    var requestKey: String
-}
 struct ReceiveAllocation: Codable, Equatable, Sendable {
     var operationID: String
     var accountID: String
@@ -110,15 +105,6 @@ actor ReceiveEngine {
         }
     }
 
-    // Compatibility entry: explicit unkeyed refresh remains an awaited sync command.
-    func synchronize(accountID: String, network: String, session: AuthorizationSession,
-                     connectionID: String, peer: PeerEvidence) async throws -> AccountSyncRecord {
-        try beginCall()
-        defer { finishCall() }
-        return try await refresh(accountID: accountID, network: network, capability: "sync",
-                                 session: session, connectionID: connectionID, peer: peer)
-    }
-
     func synchronize(_ request: AccountOperationRequest, session: AuthorizationSession,
                      connectionID: String, peer: PeerEvidence) async throws -> AccountOperationSnapshot {
         try requireRunning()
@@ -127,22 +113,20 @@ actor ReceiveEngine {
         return value
     }
 
-    func createOperation(_ request: ReceiveRequest, session: AuthorizationSession,
+    func createOperation(_ request: AccountOperationRequest, session: AuthorizationSession,
                          connectionID: String, peer: PeerEvidence) async throws -> AccountOperationSnapshot {
         try requireRunning()
-        let value = try begin(AccountOperationRequest(accountID: request.accountID, network: request.network,
-            requestKey: request.requestKey), effect: .receive, session: session, connectionID: connectionID, peer: peer)
+        let value = try begin(request, effect: .receive, session: session, connectionID: connectionID, peer: peer)
         if value.state == .pending { _ = schedule(value, session: session, connectionID: connectionID, peer: peer) }
         return value
     }
 
     // M2 callers await the same operation; the public facade uses createOperation for prompt pending results.
-    func create(_ request: ReceiveRequest, session: AuthorizationSession,
+    func create(_ request: AccountOperationRequest, session: AuthorizationSession,
                 connectionID: String, peer: PeerEvidence) async throws -> ReceiveAllocation {
         try beginCall()
         defer { finishCall() }
-        let value = try begin(AccountOperationRequest(accountID: request.accountID, network: request.network,
-            requestKey: request.requestKey), effect: .receive, session: session, connectionID: connectionID, peer: peer)
+        let value = try begin(request, effect: .receive, session: session, connectionID: connectionID, peer: peer)
         if value.state == .pending {
             try await schedule(value, session: session, connectionID: connectionID, peer: peer).value
         }
@@ -350,19 +334,6 @@ actor ReceiveEngine {
         if record.result.isEmpty { return AccountOperationResult(generation: state.authorization.generation,
                                                                credentialGeneration: session.credentialGeneration) }
         return try JSONDecoder().decode(AccountOperationResult.self, from: record.result)
-    }
-
-    private func refresh(accountID: String, network: String, capability: String, session: AuthorizationSession,
-                         connectionID: String, peer: PeerEvidence) async throws -> AccountSyncRecord {
-        let token = try command("account.refreshBegin", accountID: accountID, network: network, capability: capability,
-            session: session, connectionID: connectionID, peer: peer) { state in
-            try beginAccountRefresh(&state, accountID: accountID, network: network)
-        }
-        let observed = try await boundary.refresh(accountID: accountID, network: network)
-        return try command("account.refreshComplete", accountID: accountID, network: network, capability: capability,
-            session: session, connectionID: connectionID, peer: peer) { state in
-            try completeAccountRefresh(&state, token: token, observed: observed)
-        }
     }
 
     private func requireRunning() throws {

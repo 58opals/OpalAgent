@@ -68,9 +68,9 @@ actor PaymentEngine {
                 guard let id = retained.paymentID, let payment = state.payments.first(where: { $0.id == id }),
                       payment.originGrantID == session.principal.grantID else { throw PaymentFailure.unavailable }
                 guard retained.binding == binding else { throw PaymentFailure.conflictingRequest }
-                return Self.snapshot(payment, state: state)
+                return PaymentSnapshot(payment: payment, state: state)
             }
-            guard !Self.isHeld(request.accountID, state: state) else { throw PaymentFailure.accountRestricted }
+            guard !state.isAccountRestricted(request.accountID) else { throw PaymentFailure.accountRestricted }
             guard request.expiresAt.map({ $0 > now }) ?? true else { throw PaymentFailure.invalidRequest }
             let id = UUID().uuidString
             let payment = PaymentRecord(id: id, accountID: request.accountID, network: request.network,
@@ -85,7 +85,7 @@ actor PaymentEngine {
                 disposition: .unsubmitted, result: Data(), consumedAttemptID: nil, tombstone: false,
                 originGrantID: session.principal.grantID))
             Self.hold(id, accountID: request.accountID, state: &state)
-            return Self.snapshot(payment, state: state)
+            return PaymentSnapshot(payment: payment, state: state)
         }
         if snapshot.payment.disposition == .preparing { schedulePreparation(snapshot.payment.id) }
         return snapshot
@@ -100,7 +100,7 @@ actor PaymentEngine {
             do {
                 let payment = try Self.visible(operationID, access: access, state: state,
                                                policy: authorityPolicy, capability: "read", now: now)
-                return Self.snapshot(payment, state: state)
+                return PaymentSnapshot(payment: payment, state: state)
             } catch { throw PaymentFailure.unavailable }
         }
     }
@@ -118,7 +118,7 @@ actor PaymentEngine {
                 }), let id = request.paymentID else { throw PaymentFailure.unavailable }
                 let payment = try Self.visible(id, access: access, state: state, policy: authorityPolicy,
                                                capability: "read", now: now)
-                return Self.snapshot(payment, state: state)
+                return PaymentSnapshot(payment: payment, state: state)
             } catch { throw PaymentFailure.unavailable }
         }
     }
@@ -133,7 +133,7 @@ actor PaymentEngine {
         return try continuity.inspect { state in
             try Self.authority(state, policy: authorityPolicy).requireOwner(owner: owner, now: now)
             guard let payment = state.payments.first(where: { $0.id == operationID }) else { throw PaymentFailure.unavailable }
-            return Self.snapshot(payment, state: state)
+            return PaymentSnapshot(payment: payment, state: state)
         }
     }
 
@@ -150,13 +150,13 @@ actor PaymentEngine {
                 if state.payments[index].preview.map({ now >= $0.leaseDeadline }) == true ||
                     state.payments[index].request?.expiresAt.map({ now >= $0 }) == true {
                     Self.closeUnsubmitted(operationID, reason: "expired", state: &state)
-                    return (Self.snapshot(state.payments[index], state: state), true)
+                    return (PaymentSnapshot(payment: state.payments[index], state: state), true)
                 }
                 try Self.originAuthority(state.payments[index], state: state, policy: authorityPolicy, now: now)
                 try Self.livePreview(state.payments[index], now: now)
                 state.payments[index].disposition = state.paymentPolicy.approvalRequired ? .pendingApproval : .ready
             }
-            return (Self.snapshot(state.payments[index], state: state), false)
+            return (PaymentSnapshot(payment: state.payments[index], state: state), false)
         }
         if expired {
             track { await self.disposeAndRelease(operationID) }
@@ -182,14 +182,14 @@ actor PaymentEngine {
             if !payment.disposition.isUnsubmitted,
                state.approvals.contains(where: { $0.paymentID == operationID && !$0.ownerRelay && $0.active &&
                     $0.generation == state.authorization.generation && $0.policyRevision == state.paymentPolicy.revision }) {
-                return (Self.snapshot(payment, state: state), false)
+                return (PaymentSnapshot(payment: payment, state: state), false)
             }
             guard [.pendingApproval, .ready].contains(payment.disposition), let preview = payment.preview else {
                 throw PaymentFailure.invalidTransition
             }
             if now >= preview.leaseDeadline || payment.request?.expiresAt.map({ now >= $0 }) == true {
                 Self.closeUnsubmitted(operationID, reason: "expired", state: &state)
-                return (Self.snapshot(state.payments[index], state: state), true)
+                return (PaymentSnapshot(payment: state.payments[index], state: state), true)
             }
             try Self.originAuthority(payment, state: state, policy: authorityPolicy, now: now)
             try Self.livePreview(payment, now: now)
@@ -203,7 +203,7 @@ actor PaymentEngine {
                     policyRevision: state.paymentPolicy.revision))
             }
             state.payments[index].disposition = .ready
-            return (Self.snapshot(state.payments[index], state: state), false)
+            return (PaymentSnapshot(payment: state.payments[index], state: state), false)
         }
         if expired { track { await self.disposeAndRelease(operationID) } }
         else if snapshot.payment.disposition == .ready { scheduleRelay(operationID) }
@@ -228,7 +228,7 @@ actor PaymentEngine {
             do {
                 let payment = try Self.visible(operationID, access: access, state: state,
                     policy: authorityPolicy, capability: "cancel", now: clock.read().wall)
-                return Self.snapshot(payment, state: state)
+                return PaymentSnapshot(payment: payment, state: state)
             } catch { throw PaymentFailure.unavailable }
         }
     }
@@ -415,7 +415,7 @@ actor PaymentEngine {
             try Self.authority(state, policy: authorityPolicy).requireOwner(owner: owner, now: now)
             guard let row = state.requests.first(where: { $0.principalID == "owner" && $0.method == "authorize_payment_relay" && $0.key == command.key }) else { return nil }
             guard row.binding == (try paymentEncoding(command)) else { throw PaymentFailure.conflictingRequest }
-            var snapshot = Self.snapshot(state.payments[try Self.index(command.operationID, state)], state: state)
+            var snapshot = PaymentSnapshot(payment: state.payments[try Self.index(command.operationID, state)], state: state)
             snapshot.ownerReceipt = row
             return snapshot
         }
@@ -641,7 +641,7 @@ actor PaymentEngine {
                 let result = await invocation.result()
                 await self.finishTransport(result, operationID: id, attemptID: attemptID, evidenceRevision: admissionRevision)
             }
-            return try continuity.inspect { state in Self.snapshot(state.payments[try Self.index(id, state)], state: state) }
+            return try continuity.inspect { state in PaymentSnapshot(payment: state.payments[try Self.index(id, state)], state: state) }
         } catch {
             if !didAdmit {
                 activeAttemptID = nil
@@ -979,9 +979,6 @@ actor PaymentEngine {
         guard let index = state.payments.firstIndex(where: { $0.id == id }) else { throw PaymentFailure.unavailable }
         return index
     }
-    private static func isHeld(_ accountID: String, state: CanonicalState) -> Bool {
-        state.gates.contains { $0.accountID == accountID && (!$0.liabilityIDs.isEmpty || !$0.restrictions.isEmpty) }
-    }
     private static func hold(_ id: String, accountID: String, state: inout CanonicalState) {
         if let index = state.gates.firstIndex(where: { $0.accountID == accountID }) {
             if !state.gates[index].liabilityIDs.contains(id) { state.gates[index].liabilityIDs.append(id) }
@@ -1006,12 +1003,5 @@ actor PaymentEngine {
         for approvalIndex in state.approvals.indices where state.approvals[approvalIndex].paymentID == id {
             state.approvals[approvalIndex].active = false
         }
-    }
-    private static func snapshot(_ payment: PaymentRecord, state: CanonicalState) -> PaymentSnapshot {
-        PaymentSnapshot(payment: payment, accountRestricted: isHeld(payment.accountID, state: state), blocker: payment.blocker,
-            liabilityContextDigest: accountLiabilityContextDigest(accountID: payment.accountID, state: state),
-            walletID: state.authorization.walletID, currentWalletGeneration: state.authorization.generation,
-            currentPolicyRevision: state.paymentPolicy.revision,
-            previewContextDigest: paymentPreviewContextDigest(payment, state: state))
     }
 }

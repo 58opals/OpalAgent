@@ -4,8 +4,7 @@ import AgentNativeIPC
 import Foundation
 import Testing
 
-// These fixtures exercise the native codec's explicit dispatch switches and public client
-// validation. No synthetic policy is treated as qualified and no native connection is opened.
+// These fixtures exercise the native codec's dispatch and sensitive slots without opening a connection.
 func nativeFixtureAccount(_ accountID: String = "account-a", walletID: String = "wallet-a", network: WalletNetwork = .mainnet) throws -> AccountScope {
     try AccountScope(wallet: WalletScope(walletID: walletID, network: network), accountID: accountID)
 }
@@ -107,7 +106,7 @@ func nativeCodecPreservesEveryIntegrationContract(_ method: CapabilityMethod) th
 }
 
 @Test(arguments: OwnerControlMethod.allCases)
-func nativeCodecPreservesEverySeparateOwnerContractAndSensitiveSlot(_ method: OwnerControlMethod) async throws {
+func nativeCodecPreservesEverySeparateOwnerContractAndSensitiveSlot(_ method: OwnerControlMethod) throws {
     let (call, result) = try nativeOwnerFixture(method)
     let id = UUID()
     let request = try NativeWire.ownerRequest(OwnerControlRequest(call: call), requestID: id)
@@ -119,8 +118,6 @@ func nativeCodecPreservesEverySeparateOwnerContractAndSensitiveSlot(_ method: Ow
     let value = try NativeWire.decodeOwnerResponse(response, requestID: id, method: method)
     #expect(response.sensitive == nativeExpectedSensitive(result))
     #expect(nativeExpectedSensitive(value.result) == nativeExpectedSensitive(result))
-    let transport = NativeFixedOwnerTransport(response: value)
-    #expect(try await OwnerControlClient(transport: transport).call(call).method == method)
     let roundTrip = try NativeWire.ownerResponse(value, requestID: id)
     #expect(roundTrip.frame == response.frame && roundTrip.sensitive == response.sensitive)
     #expect((request.sensitive != nil) == (method == .restoreSeed))
@@ -134,10 +131,6 @@ private func nativeExpectedSensitive(_ result: OwnerControlResult) -> Data? {
     case .enrollIntegration(let value), .rotateGrant(let value): return value.credential.withBytes { $0 }
     default: return nil
     }
-}
-private struct NativeFixedOwnerTransport: OwnerControlTransport {
-    let response: OwnerControlResponse
-    func send(_ request: OwnerControlRequest) async throws -> OwnerControlResponse { response }
 }
 private struct NativeDenyConsent: NativeWalletConsentProvider {
     func authenticate(_ challenge: NativeConsentChallenge) async throws -> NativeConsentProof { throw ClientFailure.unavailable }

@@ -311,7 +311,11 @@ private func bchComposedFixture(funded: Bool = true) async throws -> BCHComposed
             handlers: integration, connection: bridge, completed: {
                 if case .payment(let value) = $0 { return value.state == .prepared }; return false
             }) else { throw BCHAssemblyFailure.unexpectedResult }
-        #expect(payment.preview?.amountSatoshis == 10_000)
+        let preview = try #require(payment.preview)
+        #expect(preview.amountSatoshis == 10_000)
+        let change = try #require(preview.change.first)
+        #expect(preview.change.count == 1 && change.amountSatoshis == 40_000 - preview.feeSatoshis)
+        #expect(!change.lockingScriptHex.isEmpty)
         let naturalFundingHash = BCHPublicChain.hash(funding)
         let expectedFundingID = BCHPublicChain.hex(Data(naturalFundingHash.reversed()))
         #expect(naturalFundingHash != Data(naturalFundingHash.reversed()))
@@ -372,13 +376,13 @@ private func bchComposedFixture(funded: Bool = true) async throws -> BCHComposed
         let peer = try #require(fixture).peer
         let published: ReceiveAllocation
         var pendingAllocationCount = -1
-        let request = ReceiveRequest(accountID: custody.accountID, network: custody.network,
+        let request = AccountOperationRequest(accountID: custody.accountID, network: custody.network,
             requestKey: String(repeating: "b", count: 32))
         do {
             let initial = try #require(fixture)
             let held = AllocationLifecycleBoundary(adapter: initial.adapter)
             let receiver = try initial.store.receiveEngine(boundary: held, clock: clock)
-            let cancelledRequest = ReceiveRequest(accountID: custody.accountID, network: custody.network,
+            let cancelledRequest = AccountOperationRequest(accountID: custody.accountID, network: custody.network,
                 requestKey: String(repeating: "c", count: 32))
             let pending = Task { try await receiver.create(cancelledRequest, session: initial.session,
                 connectionID: "connection", peer: peer) }

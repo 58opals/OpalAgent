@@ -1,12 +1,12 @@
 {
-  "originHash" : "ea030858f8b16e2478bbc02a4d7d00b190bcc4110f8639eaa882c1eed224937b",
+  "originHash" : "d331fedf11c29c4372ff66185b3e6a1b73e3a8d14d8b84ac74f0466e93cd5782",
   "pins" : [
     {
       "identity" : "opalbase",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/58opals/OpalBase.git",
       "state" : {
-        "revision" : "a1e3a6c52f3f1e2d9b560ff8d8480bf4bedd542a"
+        "revision" : "124e4042e3f58537d494e7ef26f30822afb79142"
       }
     },
     {

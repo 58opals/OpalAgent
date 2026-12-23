@@ -28,15 +28,9 @@ public struct AgentAccountSnapshot: TransientAppEntity, Sendable {
 
     init(id: String, account: AgentAccountEntity, balance: BalanceProjection?, status: SyncStatusProjection) throws {
         self.id = id; self.account = account; self.balanceAvailable = balance != nil
-        if let amount = balance?.totalSatoshis {
-            guard let exact = Int(exactly: amount) else { throw AgentAutomationFailure.invalidResponse }
-            self.amountSatoshis = exact
-        } else { self.amountSatoshis = nil }
+        self.amountSatoshis = try (balance?.totalSatoshis).map(automationExact)
         self.fresh = status.observation?.fresh; self.complete = status.observation?.complete
-        if let observedAt = status.observation?.observedAt {
-            guard let exact = Int(exactly: observedAt) else { throw AgentAutomationFailure.invalidResponse }
-            self.observedAt = exact
-        } else { self.observedAt = nil }
+        self.observedAt = try (status.observation?.observedAt).map(automationExact)
         self.chainTip = status.observation?.chainTip
         self.readiness = status.readiness.state.rawValue
         self.blockers = status.readiness.blockers.map(\.rawValue)

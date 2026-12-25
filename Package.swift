@@ -13,7 +13,7 @@ let package = Package(
         .executable(name: "AgentServiceFixture", targets: ["AgentServiceFixture"])
     ],
     dependencies: [
-        .package(url: "https://github.com/58opals/OpalBase.git", revision: "3736ff2996841ab4e67b9627b80b82ea34136065"),
+        .package(url: "https://github.com/58opals/OpalBase.git", revision: "ead2d3f0a96b5a0445c723186e52e75201c45c24"),
         .package(url: "https://github.com/58opals/OpalDiagnostics.git", revision: "d3d541d52323a0cbd0b5a5442eda63feabdb9e9a")
     ],
     targets: [
